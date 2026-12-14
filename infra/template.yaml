@@ -13,6 +13,12 @@ Parameters:
     Description: An account holds one GitHub OIDC provider; set false when it already exists.
     AllowedValues: ["true", "false"]
     Default: "true"
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for SageMaker Studio. The account's default VPC is enough.
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets of that VPC.
 
 Conditions:
   ShouldCreateProvider: !Equals [!Ref CreateOIDCProvider, "true"]
@@ -92,6 +98,23 @@ Resources:
                   - s3:PutObject
                   - s3:DeleteObject
                 Resource: !Sub "${DataBucket.Arn}/*"
+
+  # SageMaker Studio, only for viewing pipelines and models in the browser.
+  StudioDomain:
+    Type: AWS::SageMaker::Domain
+    Properties:
+      DomainName: e2e-mlops
+      AuthMode: IAM
+      VpcId: !Ref VpcId
+      SubnetIds: !Ref SubnetIds
+      DefaultUserSettings:
+        ExecutionRole: !GetAtt SageMakerExecutionRole.Arn
+
+  StudioUser:
+    Type: AWS::SageMaker::UserProfile
+    Properties:
+      DomainId: !Ref StudioDomain
+      UserProfileName: default
 
   GitHubOIDCProvider:
     Type: AWS::IAM::OIDCProvider
