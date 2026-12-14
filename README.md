@@ -38,7 +38,7 @@ The last row is what the pipeline uses: three Parquet files, 174 MB in total.
 | # | Stage | Services | What it does | Status |
 |---|---|---|---|---|
 | 1 | Sources | Python script, S3 | Download, filter, upload Parquet to `raw/` | Built |
-| 2 | Validate | SageMaker Processing, SNS | Check schema, missing values, rating range, duplicates, row count. Good data goes to `curated/`, bad data to `quarantine/` with an SNS message | Planned |
+| 2 | Preprocess | SageMaker Processing | Drop incomplete rows, invalid ratings and duplicates, write clean Parquet to `processed/` | Built |
 | 3 | Features | SageMaker Processing, Feature Store | Build user and item features, sample negatives, split by time, write sparse RecordIO-protobuf | Planned |
 | 4 | Training | SageMaker Training | Train Factorization Machines as a binary classifier | Planned |
 | 5 | Evaluation | SageMaker Processing | Compute HR@10 and NDCG@10, compare with the popularity baseline | Planned |
@@ -50,6 +50,8 @@ The last row is what the pipeline uses: three Parquet files, 174 MB in total.
 
 ```
 scripts/prepare_dataset.py   download the dataset, keep 3 years, apply 5-core, write Parquet, upload to S3
+pipeline/pipeline.py         create or update the SageMaker pipeline and start a run
+pipeline/preprocess.py       preprocessing step, runs inside a SageMaker Processing job
 infra/template.yaml          CloudFormation: data bucket, SageMaker role, GitHub Actions role
 requirements.txt             pinned dependencies
 .github/workflows/ci.yml     CI: ruff on every push to main and every pull request
@@ -61,6 +63,7 @@ One CloudFormation stack, `e2e-mlops`, creates:
 |---|---|
 | Bucket `e2e-mlops-<account-id>-<region>` | All data and artifacts. Versioned, private, encrypted |
 | Role `e2e-mlops-sagemaker-execution` | The role SageMaker jobs run as |
+| SageMaker domain `e2e-mlops`, user `default` | SageMaker Studio, for viewing pipelines and models in the browser |
 | Role `e2e-mlops-github-actions` | The role GitHub Actions assumes through OIDC, trusted only for `main` of this repository. It has no permissions until the CD workflow is added |
 
 ## Setup
@@ -129,11 +132,14 @@ An account can hold only one GitHub OIDC provider. Check whether yours already h
 aws iam list-open-id-connect-providers --output text | grep token.actions.githubusercontent.com
 ```
 
-Deploy the stack. If the command above printed a provider, add `--parameter-overrides CreateOIDCProvider=false` so the stack reuses it:
+Deploy the stack into the account's default VPC, which SageMaker Studio needs. If the command above printed a provider, add `CreateOIDCProvider=false` after the other parameters so the stack reuses it:
 
 ```bash
+VPC=$(aws ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)
+SUBNETS=$(aws ec2 describe-subnets --filters Name=vpc-id,Values=$VPC --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
+
 aws cloudformation deploy --stack-name e2e-mlops --template-file infra/template.yaml \
-  --capabilities CAPABILITY_NAMED_IAM
+  --capabilities CAPABILITY_NAMED_IAM --parameter-overrides VpcId=$VPC SubnetIds=$SUBNETS
 ```
 
 Check the result:
@@ -178,7 +184,24 @@ Upload the result to `raw/` in the data bucket:
 python scripts/prepare_dataset.py --upload
 ```
 
-The later stages (validation onward) are not built yet. Their setup steps will be added here as they land.
+### 5. Run the pipeline
+
+```bash
+python pipeline/pipeline.py
+```
+
+The script creates the SageMaker pipeline `e2e-mlops` (or updates it) and starts a run. The pipeline has one step so far, `Preprocess`, which reads `raw/`, cleans the three tables and writes them to `processed/`. It runs on one `ml.t3.medium` instance and takes about 3 minutes.
+
+Follow the run in SageMaker Studio: in the SageMaker AI console open Domains, `e2e-mlops`, User profiles, launch Studio for `default`, then choose Pipelines. Or from the CLI:
+
+```bash
+aws sagemaker list-pipeline-executions --pipeline-name e2e-mlops \
+  --query 'PipelineExecutionSummaries[0].[PipelineExecutionStatus,StartTime]' --output text
+```
+
+New accounts often have a quota of 0 for larger Processing instances. If the step fails with a service limit error, request an increase in Service Quotas or change `instance_type` in `pipeline/pipeline.py`.
+
+The later stages (features onward) are not built yet. Their setup steps will be added here as they land.
 
 ## Clean up: delete everything
 
@@ -193,10 +216,13 @@ BUCKET=e2e-mlops-$(aws sts get-caller-identity --query Account --output text)-$(
 aws s3api delete-objects --bucket "$BUCKET" --delete "$(aws s3api list-object-versions --bucket "$BUCKET" \
   --query '{Objects: [Versions, DeleteMarkers][].{Key: Key, VersionId: VersionId}}' --output json)"
 
-# 2. Delete the stack.
+# 2. Delete the pipeline (it is created by pipeline/pipeline.py, not by the stack) and the stack.
+aws sagemaker delete-pipeline --pipeline-name e2e-mlops
 aws cloudformation delete-stack --stack-name e2e-mlops
 aws cloudformation wait stack-delete-complete --stack-name e2e-mlops
 ```
+
+Deleting the SageMaker domain can leave its EFS file system behind. Look for one tagged `ManagedByAmazonSageMakerResource` in the EFS console and delete it there.
 
 The stack deletes the GitHub OIDC provider if it created it. If other projects in the account use that provider, they lose access too.
 
