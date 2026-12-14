@@ -8,3 +8,6 @@ tqdm==4.70.1
 
 # Lint
 ruff==0.17.7
+
+# Pipeline
+sagemaker==3.32.0
