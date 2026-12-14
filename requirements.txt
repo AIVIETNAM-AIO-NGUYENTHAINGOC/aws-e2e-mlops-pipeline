@@ -1,6 +1,6 @@
 # Pinned so local runs and CI use the same versions.
 # Dataset script
-boto3==1.44.23
+boto3[crt]==1.44.23  # crt: needed to read `aws login` credentials
 orjson==3.13.0
 pandas==3.1.2
 pyarrow==26.0.1
