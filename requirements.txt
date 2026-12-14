@@ -1,0 +1,10 @@
+# Pinned so local runs and CI use the same versions.
+# Dataset script
+boto3==1.44.23
+orjson==3.13.0
+pandas==3.1.2
+pyarrow==26.0.1
+tqdm==4.70.1
+
+# Lint
+ruff==0.17.7
