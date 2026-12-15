@@ -2,11 +2,13 @@
 
 Each row is a (user, previous book, next book) triple, as in TransFM (Pasricha and
 McAuley, RecSys 2018, https://cseweb.ucsd.edu/~jmcauley/pdfs/recsys18a.pdf). The label
-is 1 for a real next book and 0 for a random one. The input vector has these blocks:
+is 1 for a real next book and 0 for a random one: 8 random books per real one, popular
+books more often. The input vector has these blocks:
 
     user | previous book | next book | time of both | history | content of previous | content of next
 
 Per user, the last interaction is the test set and the one before it the validation set.
+The set `full` is train and validation together, for the final model.
 """
 
 import json
@@ -19,7 +21,7 @@ from scipy.sparse import csr_matrix, hstack, save_npz
 
 IN = "/opt/ml/processing/input/processed"
 OUT = "/opt/ml/processing/output"
-NEGATIVES = 1  # random books per real interaction
+NEGATIVES = 8  # random books per real interaction
 rng = np.random.default_rng(42)
 
 df = pd.read_parquet(f"{IN}/interactions.parquet")
@@ -55,6 +57,11 @@ all_books = csr_matrix(
 df = df.dropna(subset="prev").astype({"prev": int})
 from_end = from_end[df.index]
 train, validation, test = df[from_end >= 2], df[from_end == 1], df[from_end == 0]
+
+# Random books are drawn by popularity to the power 0.75, as in word2vec: a popular book
+# the user did not take says more than an unknown one, and the power keeps rare books in.
+popularity = np.bincount(train["item"], minlength=n_items) ** 0.75
+popularity /= popularity.sum()
 
 
 def one_hot(index, size):
@@ -103,7 +110,7 @@ def with_negatives(rows):
     """Real triples (label 1) plus copies with a random next book (label 0), shuffled."""
     rows = rows[["user", "prev", "item", "prev_time", "time", "row"]]
     fake = pd.concat([rows] * NEGATIVES)
-    fake["item"] = rng.integers(0, n_items, len(fake))
+    fake["item"] = rng.choice(n_items, len(fake), p=popularity)
     data = pd.concat([rows.assign(label=1.0), fake.assign(label=0.0)])
     return data.sample(frac=1, random_state=42, ignore_index=True)
 
@@ -143,14 +150,16 @@ def write_recordio(path, matrix, labels):
 
 
 if __name__ == "__main__":
-    for name, rows in [("train", train), ("validation", validation)]:
-        data = with_negatives(rows)
+    sets = {"train": with_negatives(train), "validation": with_negatives(validation)}
+    both = pd.concat(sets.values())
+    sets["full"] = both.sample(frac=1, random_state=42, ignore_index=True)
+    for name, data in sets.items():
         matrix = vectors(data, history[data["row"]])
         data.to_parquet(f"{OUT}/{name}.parquet", index=False)
         save_npz(f"{OUT}/{name}.npz", matrix)  # the same vectors, for local training
         os.makedirs(f"{OUT}/{name}")  # one folder per training channel
         write_recordio(f"{OUT}/{name}/{name}.recordio", matrix, data["label"])
-        print(f"{name}: {len(rows):,} triples, {len(data):,} rows with negatives")
+        print(f"{name}: {int(data['label'].sum()):,} triples, {len(data):,} rows")
 
     # For ranking: each test triple without its next book, and the next-book part
     # of the vector for every book.

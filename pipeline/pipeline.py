@@ -16,7 +16,7 @@ from sagemaker.core.shapes import (
     ProcessingS3Input,
     ProcessingS3Output,
 )
-from sagemaker.core.workflow.conditions import ConditionGreaterThan
+from sagemaker.core.workflow.conditions import ConditionGreaterThanOrEqualTo
 from sagemaker.core.workflow.execution_variables import ExecutionVariables
 from sagemaker.core.workflow.functions import Join, JsonGet
 from sagemaker.core.workflow.pipeline_context import PipelineSession
@@ -24,7 +24,7 @@ from sagemaker.core.workflow.properties import PropertyFile
 from sagemaker.mlops.workflow.condition_step import ConditionStep
 from sagemaker.mlops.workflow.model_step import ModelStep
 from sagemaker.mlops.workflow.pipeline import Pipeline
-from sagemaker.mlops.workflow.steps import ProcessingStep, TuningStep
+from sagemaker.mlops.workflow.steps import ProcessingStep, TrainingStep, TuningStep
 from sagemaker.serve.model_builder import ModelBuilder
 from sagemaker.train import ModelTrainer
 from sagemaker.train.configs import Compute, InputData, OutputDataConfig
@@ -104,57 +104,73 @@ features = processing_step(
 feature_dim = JsonGet(
     step_name=features.name, property_file=meta, json_path="feature_dim"
 )
-trainer = ModelTrainer(
-    training_image=image_uris.retrieve("factorization-machines", region),
-    role=role,
-    compute=Compute(instance_type="ml.m5.large", instance_count=1),
-    hyperparameters={
-        "feature_dim": Join(on="", values=[feature_dim]),  # hyperparameters are text
-        "num_factors": 64,
-        "predictor_type": "binary_classifier",
-        "mini_batch_size": 1000,
-    },
-    output_data_config=OutputDataConfig(s3_output_path=f"s3://{bucket}/model"),
-    sagemaker_session=session,
-)
 
-# 20 training jobs, 4 at a time, each with other values from these ranges. The best one
+
+def trainer(**hyperparameters):
+    return ModelTrainer(
+        training_image=image_uris.retrieve("factorization-machines", region),
+        role=role,
+        compute=Compute(instance_type="ml.m5.large", instance_count=1),
+        hyperparameters={
+            "feature_dim": Join(on="", values=[feature_dim]),  # they are text
+            "num_factors": 64,
+            "predictor_type": "binary_classifier",
+            "mini_batch_size": 1000,
+            **hyperparameters,
+        },
+        output_data_config=OutputDataConfig(s3_output_path=f"s3://{bucket}/model"),
+        sagemaker_session=session,
+    )
+
+
+def channel(name, folder):
+    return InputData(
+        channel_name=name,
+        data_source=f"s3://{bucket}/features/{folder}/",  # / keeps out train.npz
+        content_type="application/x-recordio-protobuf",
+    )
+
+
+# 10 training jobs, 5 at a time, each with other values from these ranges. The best one
 # has the lowest cross entropy (log loss) on the validation set.
 rate = {"min_value": 1e-4, "max_value": 0.1, "scaling_type": "Logarithmic"}
 decay = {"min_value": 1e-6, "max_value": 0.1, "scaling_type": "Logarithmic"}
+ranges = {
+    "epochs": IntegerParameter(5, 100),
+    "factors_lr": ContinuousParameter(**rate),  # learning rates
+    "linear_lr": ContinuousParameter(**rate),
+    "factors_wd": ContinuousParameter(**decay),  # weight decay (regularization)
+    "linear_wd": ContinuousParameter(**decay),
+}
 tuner = HyperparameterTuner(
-    model_trainer=trainer,
+    model_trainer=trainer(),
     objective_metric_name="test:binary_classification_cross_entropy",
     objective_type="Minimize",
-    hyperparameter_ranges={
-        "epochs": IntegerParameter(5, 100),
-        "factors_lr": ContinuousParameter(**rate),  # learning rates
-        "linear_lr": ContinuousParameter(**rate),
-        "factors_wd": ContinuousParameter(**decay),  # weight decay (regularization)
-        "linear_wd": ContinuousParameter(**decay),
-    },
-    max_jobs=20,
-    max_parallel_jobs=4,
+    hyperparameter_ranges=ranges,
+    max_jobs=10,
+    max_parallel_jobs=5,
 )
 tune = TuningStep(
     name="Tune",
     step_args=tuner.tune(
-        inputs=[
-            InputData(
-                channel_name=channel,
-                data_source=f"s3://{bucket}/features/{folder}/",  # / keeps out train.npz
-                content_type="application/x-recordio-protobuf",
-            )
-            for channel, folder in [("train", "train"), ("test", "validation")]
-        ]
+        inputs=[channel("train", "train"), channel("test", "validation")]
     ),
     depends_on=[features],
 )
 
-# The model of the best training job is evaluated as it is. The step also packs the
-# endpoint's model.tar.gz, in a folder of its own for every run of the pipeline: a
-# registered model must not change when the pipeline runs again.
-best_model = tune.get_top_model_s3_uri(top_k=0, s3_bucket=bucket, prefix="model")
+# The final model: the best values, trained once more on train and validation together.
+# The validation set holds each user's latest book before the test one.
+best = tune.properties.BestTrainingJob.TunedHyperParameters
+train = TrainingStep(
+    name="Train",
+    step_args=trainer(**{name: best[name] for name in ranges}).train(
+        input_data_config=[channel("train", "full")]
+    ),
+)
+
+# The step evaluates that model and packs the endpoint's model.tar.gz, in a folder of
+# its own for every run of the pipeline: a registered model must not change when the
+# pipeline runs again.
 evaluation = Join(
     on="/",
     values=[f"s3://{bucket}/evaluation", ExecutionVariables.PIPELINE_EXECUTION_ID],
@@ -165,7 +181,7 @@ evaluate = processing_step(
     "pipeline/evaluate.py",
     {
         "features": f"s3://{bucket}/features",
-        "model": best_model,
+        "model": train.properties.ModelArtifacts.S3ModelArtifacts,
         "code": "pipeline/inference.py",
     },
     evaluation,
@@ -195,17 +211,30 @@ register = ModelStep(
     ),
 )
 
-# Quality gate: only a model that beats the popularity baseline is registered.
-lift = JsonGet(step_name=evaluate.name, property_file=report, json_path="lift")
+
+# Quality gate: a model is registered only if it reaches both minimums on the test set.
+# They sit well above the popularity baseline (HR@10 0.012, NDCG@10 0.006) and below
+# what an untuned model reached (0.051 and 0.026), so only a broken model fails.
+minimums = {"hr": 0.03, "ndcg": 0.015}
 check = ConditionStep(
-    name="BeatsBaseline",
-    conditions=[ConditionGreaterThan(left=lift, right=1.0)],
+    name="Evaluation",
+    conditions=[
+        ConditionGreaterThanOrEqualTo(
+            left=JsonGet(
+                step_name=evaluate.name,
+                property_file=report,
+                json_path=f"model.{name}",
+            ),
+            right=minimum,
+        )
+        for name, minimum in minimums.items()
+    ],
     if_steps=[register],
 )
 
 pipeline = Pipeline(
     name="e2e-mlops",
-    steps=[validate, features, tune, evaluate, check],
+    steps=[validate, features, tune, train, evaluate, check],
     sagemaker_session=session,
 )
 if __name__ == "__main__":

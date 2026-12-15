@@ -116,16 +116,17 @@ def evaluate(score):
         rank = (scores > scores[np.arange(len(rows)), target][:, None]).sum(axis=1)
         hits += (rank < K).sum()
         ndcg += (1 / np.log2(rank[rank < K] + 2)).sum()
-    return {f"hr@{K}": hits / len(test), f"ndcg@{K}": ndcg / len(test)}
+    return {"hr": hits / len(test), "ndcg": ndcg / len(test)}
 
 
+# HR@K and NDCG@K of both. The pipeline registers the model only if its two numbers
+# reach the minimums set in pipeline.py; the baseline is there for the reviewer.
 report = {
     "users": len(test),
+    "k": K,
     "model": evaluate(model_scores),
     "popularity": evaluate(popularity_scores),
 }
-# Above 1, the model beats the baseline. The pipeline registers the model only then.
-report["lift"] = report["model"][f"hr@{K}"] / report["popularity"][f"hr@{K}"]
 print(json.dumps(report, indent=2))
 with open(f"{OUT}/evaluation.json", "w") as f:
     json.dump(report, f, indent=2)

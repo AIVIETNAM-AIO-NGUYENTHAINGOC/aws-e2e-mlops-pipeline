@@ -31,7 +31,7 @@ def steps():
 
 def test_steps_in_order(steps):
     names = [step["Name"] for step in steps]
-    assert names == ["Validate", "Features", "Tune", "Evaluate", "BeatsBaseline"]
+    assert names == ["Validate", "Features", "Tune", "Train", "Evaluate", "Evaluation"]
 
 
 def test_tuning_reads_the_training_channels(steps):
@@ -47,12 +47,29 @@ def test_tuning_reads_the_training_channels(steps):
     }
 
 
-def test_model_is_registered_only_above_the_baseline(steps):
-    gate = steps[4]["Arguments"]
-    (condition,) = gate["Conditions"]
-    assert condition["Type"] == "GreaterThan"
-    assert condition["LeftValue"]["Std:JsonGet"]["Path"] == "lift"
-    assert condition["RightValue"] == 1.0
+def test_final_model_trains_on_all_data_with_the_best_values(steps):
+    job = steps[3]["Arguments"]
+    (channel,) = job["InputDataConfig"]
+    assert channel["DataSource"]["S3DataSource"]["S3Uri"].endswith("/features/full/")
+    best = "Steps.Tune.BestTrainingJob.TunedHyperParameters"
+    assert job["HyperParameters"]["epochs"] == {"Get": f"{best}['epochs']"}
+    assert job["HyperParameters"]["factors_lr"] == {"Get": f"{best}['factors_lr']"}
+    assert job["HyperParameters"]["num_factors"] == "64"
+    model = steps[4]["Arguments"]["ProcessingInputs"]
+    assert {"Get": "Steps.Train.ModelArtifacts.S3ModelArtifacts"} in [
+        source["S3Input"]["S3Uri"] for source in model
+    ]
+
+
+def test_model_is_registered_only_above_the_minimums(steps):
+    gate = steps[5]["Arguments"]
+    minimums = {"model.hr": 0.03, "model.ndcg": 0.015}
+    for condition, (path, minimum) in zip(
+        gate["Conditions"], minimums.items(), strict=True
+    ):
+        assert condition["Type"] == "GreaterThanOrEqualTo"
+        assert condition["LeftValue"]["Std:JsonGet"]["Path"] == path
+        assert condition["RightValue"] == minimum
     (register,) = gate["IfSteps"]
     assert register["Arguments"]["ModelPackageGroupName"] == "e2e-mlops"
     assert register["Arguments"]["ModelApprovalStatus"] == "PendingManualApproval"

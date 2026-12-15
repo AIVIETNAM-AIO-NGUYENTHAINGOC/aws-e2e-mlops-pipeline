@@ -21,9 +21,11 @@ def test_features_split_per_user(out):
     assert meta["users"] == 30
     # 8 books per user: 1 has no previous book, 1 is validation, 1 is test, 5 are train.
     assert len(pd.read_parquet(out / "features/test.parquet")) == 30
-    train = pd.read_parquet(out / "features/train.parquet")
-    assert (train["label"] == 1).sum() == (train["label"] == 0).sum() == 30 * 5
-    for name in ["train", "validation", "test", "candidates"]:
+    for name, triples in [("train", 30 * 5), ("validation", 30), ("full", 30 * 6)]:
+        labels = pd.read_parquet(out / f"features/{name}.parquet")["label"]
+        assert (labels == 1).sum() == triples  # with 8 random books for each
+        assert (labels == 0).sum() == triples * 8
+    for name in ["train", "validation", "full", "test", "candidates"]:
         assert load_npz(out / f"features/{name}.npz").shape[1] == meta["feature_dim"]
 
 
@@ -72,7 +74,7 @@ def read_recordio(path):
 
 
 def test_recordio_holds_the_same_vectors(out):
-    for name in ["train", "validation"]:
+    for name in ["train", "validation", "full"]:
         matrix, labels = read_recordio(out / f"features/{name}/{name}.recordio")
         expected = load_npz(out / f"features/{name}.npz").astype("float32")
         assert matrix.shape == expected.shape
@@ -85,8 +87,8 @@ def test_evaluation_report(out):
     report = json.loads((out / "evaluation/evaluation.json").read_text())
     assert report["users"] == 30
     for scores in [report["model"], report["popularity"]]:
-        assert 0 <= scores["ndcg@10"] <= scores["hr@10"] <= 1
-    assert report["lift"] > 0
+        assert 0 <= scores["ndcg"] <= scores["hr"] <= 1
+    assert report["k"] == 10
 
 
 def test_endpoint_recommends_new_books(out, tmp_path):
