@@ -1,7 +1,7 @@
 name: Pipeline
 
 # A push to main only updates the pipeline definition on SageMaker.
-# "Run workflow" on GitHub also starts a run (20 training jobs).
+# "Run workflow" on GitHub also starts a run (11 training jobs).
 on:
   push:
     branches: [main]

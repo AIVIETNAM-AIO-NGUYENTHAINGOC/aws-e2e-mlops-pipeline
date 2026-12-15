@@ -39,10 +39,10 @@ The last row is what the pipeline uses: three Parquet files, 26 MB in total.
 |---|---|---|---|---|
 | 1 | Sources | Python script, S3 | Download, filter, upload Parquet to `raw/` | Built |
 | 2 | Validate | SageMaker Processing | Keep rows with a valid user, book, rating and timestamp, drop duplicates, write clean Parquet to `processed/` | Built |
-| 3 | Features | SageMaker Processing | Build (user, previous book, next book) triples, one-hot encode each part and add the time of both interactions, the user's earlier books and the categories, author and price range of both books, split each user's history into train, validation (second-to-last) and test (last), sample one random book per triple as a negative, write sparse RecordIO-protobuf to `features/` | Built |
-| 4 | Tuning | SageMaker Automatic Model Tuning | Train the built-in Factorization Machines 20 times as a binary classifier, each on one `ml.m5.large` with other hyperparameters, and keep the model with the lowest log loss on the validation set in `model/` | Built |
+| 3 | Features | SageMaker Processing | Build (user, previous book, next book) triples, one-hot encode each part and add the time of both interactions, the user's earlier books and the categories, author and price range of both books, split each user's history into train, validation (second-to-last) and test (last), sample 8 random books per triple as negatives (popular books more often), write sparse RecordIO-protobuf to `features/` | Built |
+| 4 | Tuning | SageMaker Automatic Model Tuning | Train the built-in Factorization Machines 10 times as a binary classifier, each on one `ml.m5.large` with other hyperparameters, and take the hyperparameters with the lowest log loss on the validation set. Then train once more with them on train and validation together: that is the model, in `model/` | Built |
 | 5 | Evaluation | SageMaker Processing | Rank all books for every test user, compute HR@10 and NDCG@10, compare with the popularity baseline, write `evaluation/evaluation.json` | Built |
-| 6 | Registry | Model Registry | If the model beats the popularity baseline, register it as a new version of the model group `e2e-mlops`, pending manual approval | Built |
+| 6 | Registry | Model Registry | If the model reaches the minimum HR@10 and NDCG@10, register it as a new version of the model group `e2e-mlops`, pending manual approval | Built |
 | 7 | Deployment | EventBridge, Lambda, SageMaker real-time endpoint | When a person approves a model version in the Model Registry, a Lambda function puts it on the endpoint `e2e-mlops` (one `ml.t2.medium`): a user id in, the 10 best books out | Built, not yet run |
 | 8 | Monitoring | Model Monitor, CloudWatch | Detect drift, trigger retraining | Later |
 
@@ -130,7 +130,7 @@ pytest
 | Test file | What it checks |
 |---|---|
 | `tests/test_steps.py` | The step scripts run from start to finish on a small made-up dataset: invalid rows are removed, each user is split into train, validation and test, the RecordIO files hold the same vectors as the `.npz` files, and the evaluation report is complete. Training uses `pipeline/train.py`, because the built-in algorithm runs only on SageMaker |
-| `tests/test_pipeline.py` | The pipeline definition builds without AWS, with the steps in order, the training channels in the right folders, and registration only when the model beats the baseline |
+| `tests/test_pipeline.py` | The pipeline definition builds without AWS, with the steps in order, the training channels in the right folders, the final training on all data with the best hyperparameters, and registration only when the model reaches the minimums |
 
 These tests show that the code runs. They say nothing about the quality of the model: that is the job of the pipeline.
 
@@ -212,22 +212,23 @@ python scripts/prepare_dataset.py --upload
 python pipeline/pipeline.py --start
 ```
 
-The script creates the SageMaker pipeline `e2e-mlops` (or updates it) and, with `--start`, starts a run. It has six steps so far. The processing steps run on one `ml.t3.medium` instance, the training jobs of the tuning step on one `ml.m5.large` each, 4 at a time:
+The script creates the SageMaker pipeline `e2e-mlops` (or updates it) and, with `--start`, starts a run. It has seven steps so far. The processing steps run on one `ml.t3.medium` instance, the training jobs of the tuning step on one `ml.m5.large` each, 5 at a time:
 
 | Step | Reads | Writes |
 |---|---|---|
 | `Validate` | `raw/` | `processed/`: the three tables, valid rows only |
-| `Features` | `processed/` | `features/`: `train/` and `validation/` in RecordIO-protobuf, the same vectors as `.npz` and the triples as Parquet, the user and book index tables, the held-out test interactions with their vectors (`test.npz`, `candidates.npz`), and `meta.json` with the vector size |
-| `Tune` | `features/train/`, `features/validation/` | `model/<job name>/output/model.tar.gz` for each of the 20 training jobs; the best one is the model |
-| `Evaluate` | `features/`, `model/` | `evaluation/`: `evaluation.json` with the metrics of the model and of the popularity baseline, and `lift`, the HR@10 of the model divided by that of the baseline |
-| `BeatsBaseline` | `evaluation.json` | Nothing. The run goes on only if `lift` is above 1 |
+| `Features` | `processed/` | `features/`: `train/`, `validation/` and `full/` (both together) in RecordIO-protobuf, the same vectors as `.npz` and the triples as Parquet, the user and book index tables, the held-out test interactions with their vectors (`test.npz`, `candidates.npz`), and `meta.json` with the vector size |
+| `Tune` | `features/train/`, `features/validation/` | `model/<job name>/output/model.tar.gz` for each of the 10 training jobs |
+| `Train` | `features/full/`, the hyperparameters of the best job of `Tune` | `model/<job name>/output/model.tar.gz`: the model |
+| `Evaluate` | `features/`, `model/` | `evaluation/`: `evaluation.json` with HR@10 and NDCG@10 of the model and of the popularity baseline, and `model.tar.gz` for the endpoint |
+| `Evaluation` | `evaluation.json` | Nothing. The run goes on only if the model reaches HR@10 of 0.03 and NDCG@10 of 0.015 on the test set |
 | `Register` | `model.tar.gz` packed by `Evaluate`: the scoring matrices and `inference.py` | A new version in the Model Registry group `e2e-mlops`, with status `PendingManualApproval` |
 
-GitHub Actions does the same: the workflow `Pipeline` updates the pipeline on every push to `main` that changes `pipeline/`, and starts a run when it is started by hand (Actions, Pipeline, Run workflow). It signs in to AWS as the role `e2e-mlops-github-actions`; store the ARN of that role once as a repository variable:
+GitHub Actions does the same: the workflow `Pipeline` updates the pipeline on every push to `main` that changes `pipeline/`, and starts a run when it is started by hand (Actions, Pipeline, Run workflow). It signs in to AWS with OIDC as the role `e2e-mlops-github-actions`, so GitHub stores no AWS secrets. It only needs to know which role to assume. Save the role ARN as a repository variable:
 
 ```bash
-gh variable set AWS_ROLE_ARN --body "$(aws cloudformation describe-stacks --stack-name e2e-mlops \
-  --query 'Stacks[0].Outputs[?OutputKey==`GitHubActionsRoleArn`].OutputValue' --output text)"
+gh variable set AWS_ROLE_ARN --repo <owner>/<repo> --body "$(aws cloudformation describe-stacks \
+  --stack-name e2e-mlops --query "Stacks[0].Outputs[?OutputKey=='GitHubActionsRoleArn'].OutputValue" --output text)"
 ```
 
 Follow the run in SageMaker Studio: in the SageMaker AI console open Domains, `e2e-mlops`, User profiles, launch Studio for `default`, then choose Pipelines. Or from the CLI:
@@ -243,7 +244,7 @@ The later stages (registry onward) are not built yet. Their setup steps will be 
 
 ### 6. Approve a model and call the endpoint
 
-A run that beats the baseline registers a model version with the status `PendingManualApproval`. Approve it in Studio (Models, Registered models, `e2e-mlops`), or from the CLI:
+A run whose model reaches the minimums registers a model version with the status `PendingManualApproval`. Approve it in Studio (Models, Registered models, `e2e-mlops`), or from the CLI:
 
 ```bash
 aws sagemaker update-model-package --model-approval-status Approved --model-package-arn \
@@ -294,6 +295,8 @@ aws cloudformation wait stack-delete-complete --stack-name e2e-mlops
 Deleting the SageMaker domain can leave its EFS file system behind. Look for one tagged `ManagedByAmazonSageMakerResource` in the EFS console and delete it there.
 
 The stack deletes the GitHub OIDC provider if it created it. If other projects in the account use that provider, they lose access too.
+
+On GitHub, delete the variable: `gh variable delete AWS_ROLE_ARN --repo <owner>/<repo>`. Without the stack, the `Pipeline` workflow fails on the next push to `main` that changes `pipeline/`.
 
 On your machine, `data/download/` holds 11 GB that is only needed to rebuild the dataset with other settings: `rm -rf data/download`.
 
