@@ -82,3 +82,8 @@ def test_model_is_registered_only_above_the_minimums(steps):
         "Std:Join"
     ]["Values"]
     assert container["Environment"]["SAGEMAKER_PROGRAM"] == "inference.py"
+
+
+def test_only_the_steps_before_evaluate_are_cached(steps):
+    cached = [step["Name"] for step in steps if "CacheConfig" in step]
+    assert cached == ["Validate", "Features", "Tune", "Train"]

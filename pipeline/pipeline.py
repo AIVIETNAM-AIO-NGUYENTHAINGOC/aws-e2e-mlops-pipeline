@@ -24,7 +24,12 @@ from sagemaker.core.workflow.properties import PropertyFile
 from sagemaker.mlops.workflow.condition_step import ConditionStep
 from sagemaker.mlops.workflow.model_step import ModelStep
 from sagemaker.mlops.workflow.pipeline import Pipeline
-from sagemaker.mlops.workflow.steps import ProcessingStep, TrainingStep, TuningStep
+from sagemaker.mlops.workflow.steps import (
+    CacheConfig,
+    ProcessingStep,
+    TrainingStep,
+    TuningStep,
+)
 from sagemaker.serve.model_builder import ModelBuilder
 from sagemaker.train import ModelTrainer
 from sagemaker.train.configs import Compute, InputData, OutputDataConfig
@@ -46,6 +51,11 @@ processor = ScriptProcessor(
     instance_count=1,
     sagemaker_session=session,
 )
+
+# A step whose job would be the same as in an earlier run (same script, settings and S3
+# locations) is skipped and its earlier result is used. New files under the same S3
+# location do not count as a change.
+cache = CacheConfig(enable_caching=True, expire_after="P30D")
 
 
 def processing_step(name, code, sources, destination, **options):
@@ -87,6 +97,7 @@ validate = processing_step(
     "pipeline/validate.py",
     {"raw": f"s3://{bucket}/raw"},
     f"s3://{bucket}/processed",
+    cache_config=cache,
 )
 
 # Training needs the length of the input vector, which the features step writes to meta.json.
@@ -98,6 +109,7 @@ features = processing_step(
     f"s3://{bucket}/features",
     depends_on=[validate],
     property_files=[meta],
+    cache_config=cache,
 )
 
 feature_dim = JsonGet(
@@ -158,6 +170,7 @@ tune = TuningStep(
         inputs=[channel("train", "train"), channel("test", "validation")]
     ),
     depends_on=[features],
+    cache_config=cache,
 )
 
 # The final model: the best values, trained once more on train and validation together.
@@ -168,11 +181,12 @@ train = TrainingStep(
     step_args=trainer(**{name: best[name] for name in ranges}).train(
         input_data_config=[channel("train", "full")]
     ),
+    cache_config=cache,
 )
 
 # The step evaluates that model and packs the endpoint's model.tar.gz, in a folder of
 # its own for every run of the pipeline: a registered model must not change when the
-# pipeline runs again.
+# pipeline runs again. That is also why this step is never skipped.
 evaluation = Join(
     on="/",
     values=[f"s3://{bucket}/evaluation", ExecutionVariables.PIPELINE_EXECUTION_ID],

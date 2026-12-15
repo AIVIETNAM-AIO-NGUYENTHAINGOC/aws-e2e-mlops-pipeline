@@ -184,6 +184,8 @@ The script creates the SageMaker pipeline `e2e-mlops` (or updates it) and, with 
 | `Evaluation` | `evaluation.json` | Nothing. The run goes on only if the model reaches HR@10 of 0.15 and NDCG@10 of 0.15 on the test set |
 | `Register` | `model.tar.gz` packed by `Evaluate`: the scoring matrices and `inference.py` | A new version in the Model Registry group `e2e-mlops`, with status `PendingManualApproval` |
 
+The first four steps are cached for 30 days: a step whose script, settings and S3 locations are the same as in an earlier run is skipped, and its earlier result is used. New files under the same S3 location do not count as a change, so after uploading new data to `raw/`, set `enable_caching` to `False` in `pipeline/pipeline.py` for one run.
+
 GitHub Actions does the same: the workflow `Pipeline` updates the pipeline and starts a run on every push to `main` that changes `pipeline/`, and when it is started by hand (Actions, Pipeline, Run workflow). It signs in to AWS with OIDC as the role `e2e-mlops-github-actions`, so GitHub stores no AWS secrets. It only needs to know which role to assume. Save the role ARN as a repository variable:
 
 ```bash
