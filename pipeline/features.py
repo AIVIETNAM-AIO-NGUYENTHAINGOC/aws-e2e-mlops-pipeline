@@ -2,7 +2,7 @@
 
 Each row is a (user, previous book, next book) triple, as in TransFM (Pasricha and
 McAuley, RecSys 2018, https://cseweb.ucsd.edu/~jmcauley/pdfs/recsys18a.pdf). The label
-is 1 for a real next book and 0 for a random one: 8 random books per real one, popular
+is 1 for a real next book and 0 for a random one: 4 random books per real one, popular
 books more often. The input vector has these blocks:
 
     user | previous book | next book | time of both | history | content of previous | content of next
@@ -21,10 +21,12 @@ from scipy.sparse import csr_matrix, hstack, save_npz
 
 IN = "/opt/ml/processing/input/processed"
 OUT = "/opt/ml/processing/output"
-NEGATIVES = 8  # random books per real interaction
+NEGATIVES = 4  # random books per real interaction
 rng = np.random.default_rng(42)
 
 df = pd.read_parquet(f"{IN}/interactions.parquet")
+# With fewer than 3 books a user has no validation or test row.
+df = df[df.groupby("user_id")["user_id"].transform("size") >= 3]
 df = df.sort_values(["user_id", "timestamp"], kind="stable")
 df["user"], user_ids = pd.factorize(df["user_id"])
 df["item"], item_ids = pd.factorize(df["parent_asin"])
@@ -36,7 +38,7 @@ df["prev"] = by_user["item"].shift()
 df["prev_time"] = by_user["time"].shift()
 df["bought"] = by_user.cumcount()  # books the user bought before this one
 df["row"] = np.arange(len(df))
-from_end = by_user.cumcount(ascending=False)
+df["left"] = by_user.cumcount(ascending=False)  # books the user bought after this one
 
 # History: the books the user bought earlier, with weights that add up to 1.
 earlier = df[["user", "item", "bought"]]
@@ -55,8 +57,7 @@ all_books = csr_matrix(
 
 # The first interaction of a user has no previous book, so it is not a row.
 df = df.dropna(subset="prev").astype({"prev": int})
-from_end = from_end[df.index]
-train, validation, test = df[from_end >= 2], df[from_end == 1], df[from_end == 0]
+train, validation, test = df[df["left"] >= 2], df[df["left"] == 1], df[df["left"] == 0]
 
 # Random books are drawn by popularity to the power 0.75, as in word2vec: a popular book
 # the user did not take says more than an unknown one, and the power keeps rare books in.
@@ -73,11 +74,11 @@ def one_hot(index, size):
 books = (
     pd.read_parquet(f"{IN}/items.parquet").set_index("parent_asin").reindex(item_ids)
 )
-listed = books["categories"].explode().dropna()
+listed = books["categories"].reset_index(drop=True).explode().dropna()  # index: book
 category, category_names = pd.factorize(listed)
-book = pd.Index(item_ids).get_indexer(listed.index)
 categories = csr_matrix(
-    (np.ones(len(book)), (book, category)), shape=(n_items, len(category_names))
+    (np.ones(len(listed)), (listed.index, category)),
+    shape=(n_items, len(category_names)),
 )
 names = books["store"].fillna("").str.split(" (", regex=False).str[0]  # "Name (Author)"
 author, author_names = pd.factorize(names)
@@ -149,38 +150,36 @@ def write_recordio(path, matrix, labels):
             out.write(header + data + b"\0" * (-len(data) % 4))
 
 
-if __name__ == "__main__":
-    sets = {"train": with_negatives(train), "validation": with_negatives(validation)}
-    both = pd.concat(sets.values())
-    sets["full"] = both.sample(frac=1, random_state=42, ignore_index=True)
-    for name, data in sets.items():
-        matrix = vectors(data, history[data["row"]])
-        data.to_parquet(f"{OUT}/{name}.parquet", index=False)
-        save_npz(f"{OUT}/{name}.npz", matrix)  # the same vectors, for local training
-        os.makedirs(f"{OUT}/{name}")  # one folder per training channel
-        write_recordio(f"{OUT}/{name}/{name}.recordio", matrix, data["label"])
-        print(f"{name}: {int(data['label'].sum()):,} triples, {len(data):,} rows")
-
-    # For ranking: each test triple without its next book, and the next-book part
-    # of the vector for every book.
-    test[["user", "item"]].to_parquet(f"{OUT}/test.parquet", index=False)
-    save_npz(f"{OUT}/test.npz", vectors(test, history[test["row"]], next_book=False))
-    # For the endpoint: the same vector for each user's next book after all the data.
-    now = test.assign(prev=test["item"], prev_time=test["time"], time=df["time"].max())
-    now = now.sort_values("user")
+sets = {"train": with_negatives(train), "validation": with_negatives(validation)}
+both = pd.concat(sets.values())
+sets["full"] = both.sample(frac=1, random_state=42, ignore_index=True)
+for name, data in sets.items():
+    matrix = vectors(data, history[data["row"]])
+    data.to_parquet(f"{OUT}/{name}.parquet", index=False)
     save_npz(
-        f"{OUT}/serving.npz", vectors(now, all_books[now["user"]], next_book=False)
-    )
-    before = csr_matrix((n_items, n_users + n_items))
-    between = csr_matrix((n_items, 2 + n_items + content.shape[1]))
-    every_book = one_hot(np.arange(n_items), n_items)
-    candidates = hstack([before, every_book, between, content], format="csr")
-    save_npz(f"{OUT}/candidates.npz", candidates)
+        f"{OUT}/{name}.npz", matrix
+    )  # the same vectors, for train.py and the tests
+    os.makedirs(f"{OUT}/{name}")  # one folder per training channel
+    write_recordio(f"{OUT}/{name}/{name}.recordio", matrix, data["label"])
+    print(f"{name}: {int(data['label'].sum()):,} triples, {len(data):,} rows")
 
-    # Row number = the index used in the vectors.
-    pd.DataFrame({"user_id": user_ids}).to_parquet(f"{OUT}/users.parquet")
-    pd.DataFrame({"parent_asin": item_ids}).to_parquet(f"{OUT}/items.parquet")
-    meta = {"users": n_users, "items": n_items, "feature_dim": candidates.shape[1]}
-    with open(f"{OUT}/meta.json", "w") as out:
-        json.dump(meta, out)
-    print(meta)
+# For ranking: each test triple without its next book, and the next-book part of the
+# vector for every book.
+test[["user", "item"]].to_parquet(f"{OUT}/test.parquet", index=False)
+save_npz(f"{OUT}/test.npz", vectors(test, history[test["row"]], next_book=False))
+before = csr_matrix((n_items, n_users + n_items))
+between = csr_matrix((n_items, 2 + n_items + content.shape[1]))
+every_book = one_hot(np.arange(n_items), n_items)
+candidates = hstack([before, every_book, between, content], format="csr")
+save_npz(f"{OUT}/candidates.npz", candidates)
+# For the endpoint: the same vector for each user's next book after all the data.
+now = test.assign(prev=test["item"], prev_time=test["time"], time=df["time"].max())
+save_npz(f"{OUT}/serving.npz", vectors(now, all_books[now["user"]], next_book=False))
+
+# Row number = the index used in the vectors.
+pd.DataFrame({"user_id": user_ids}).to_parquet(f"{OUT}/users.parquet")
+pd.DataFrame({"parent_asin": item_ids}).to_parquet(f"{OUT}/items.parquet")
+meta = {"users": n_users, "items": n_items, "feature_dim": candidates.shape[1]}
+with open(f"{OUT}/meta.json", "w") as out:
+    json.dump(meta, out)
+print(meta)

@@ -12,8 +12,10 @@ from scipy.sparse import csr_matrix, load_npz
 def test_validate_removes_invalid_rows(out):
     interactions = pd.read_parquet(out / "processed/interactions.parquet")
     assert len(interactions) == 30 * 8
+    assert interactions["user_id"].nunique() == 30
     assert not interactions.duplicated(["user_id", "parent_asin"]).any()
-    assert len(pd.read_parquet(out / "processed/reviews.parquet")) == 30 * 8
+    items = pd.read_parquet(out / "processed/items.parquet")
+    assert set(items["parent_asin"]) == set(interactions["parent_asin"])
 
 
 def test_features_split_per_user(out):
@@ -23,8 +25,8 @@ def test_features_split_per_user(out):
     assert len(pd.read_parquet(out / "features/test.parquet")) == 30
     for name, triples in [("train", 30 * 5), ("validation", 30), ("full", 30 * 6)]:
         labels = pd.read_parquet(out / f"features/{name}.parquet")["label"]
-        assert (labels == 1).sum() == triples  # with 8 random books for each
-        assert (labels == 0).sum() == triples * 8
+        assert (labels == 1).sum() == triples
+        assert (labels == 0).sum() == triples * 4  # 4 random books for each
     for name in ["train", "validation", "full", "test", "candidates"]:
         assert load_npz(out / f"features/{name}.npz").shape[1] == meta["feature_dim"]
 
@@ -87,8 +89,8 @@ def test_evaluation_report(out):
     report = json.loads((out / "evaluation/evaluation.json").read_text())
     assert report["users"] == 30
     for scores in [report["model"], report["popularity"]]:
-        assert 0 <= scores["ndcg"] <= scores["hr"] <= 1
-    assert report["k"] == 10
+        assert 0 < scores["ndcg"] <= scores["hr"] <= 1
+        assert scores["hr"] > 0.2  # the made-up data is easy
 
 
 def test_endpoint_recommends_new_books(out, tmp_path):
