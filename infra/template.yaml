@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: Data bucket, SageMaker execution role and GitHub Actions role for the MLOps pipeline.
+Description: Data bucket, roles, Model Registry group and deployment function of the MLOps pipeline.
 
 Parameters:
   GitHubSubjectPrefix:
@@ -116,6 +116,13 @@ Resources:
       DomainId: !Ref StudioDomain
       UserProfileName: default
 
+  # Model Registry: every model the pipeline registers becomes a version in this group.
+  ModelGroup:
+    Type: AWS::SageMaker::ModelPackageGroup
+    Properties:
+      ModelPackageGroupName: e2e-mlops
+      ModelPackageGroupDescription: Book recommender, Factorization Machines
+
   GitHubOIDCProvider:
     Type: AWS::IAM::OIDCProvider
     Condition: ShouldCreateProvider
@@ -124,7 +131,7 @@ Resources:
       ClientIdList:
         - sts.amazonaws.com
 
-  # The role GitHub Actions assumes. It has no permissions until the CD workflow needs them.
+  # The role GitHub Actions assumes, with only what the pipeline workflow calls.
   GitHubActionsRole:
     Type: AWS::IAM::Role
     Properties:
@@ -144,6 +151,177 @@ Resources:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
                 # Pushes to main only: pull requests and forks get no AWS access.
                 token.actions.githubusercontent.com:sub: !Sub "${GitHubSubjectPrefix}:ref:refs/heads/main"
+      Policies:
+        # pipeline.yml: upload the step scripts, update the pipeline, start a run.
+        - PolicyName: pipeline
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sagemaker:CreatePipeline
+                  - sagemaker:UpdatePipeline
+                  - sagemaker:DescribePipeline
+                  - sagemaker:StartPipelineExecution
+                  - sagemaker:ListTags
+                  - sagemaker:AddTags
+                Resource:
+                  - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/e2e-mlops"
+                  - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/e2e-mlops/*"
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource: !GetAtt DataBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "${DataBucket.Arn}/e2e-mlops/*" # the step scripts
+              - Effect: Allow
+                Action: s3:ListAllMyBuckets # the SageMaker SDK lists the buckets
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:SimulatePrincipalPolicy # the SageMaker SDK checks the role
+                Resource: !GetAtt SageMakerExecutionRole.Arn
+              # Hand the execution role to SageMaker, and to nothing else.
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt SageMakerExecutionRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: sagemaker.amazonaws.com
+
+  # Deployment: approving a model version in the Model Registry puts it on the endpoint.
+  DeployRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: e2e-mlops-deploy
+      Description: A model version of the group e2e-mlops was approved
+      EventPattern:
+        source: [aws.sagemaker]
+        detail-type: [SageMaker Model Package State Change]
+        detail:
+          ModelPackageGroupName: [e2e-mlops]
+          ModelApprovalStatus: [Approved]
+          UpdatedModelPackageFields: [ModelApprovalStatus] # the approval itself, not a later edit
+      Targets:
+        - Id: deploy
+          Arn: !GetAtt DeployFunction.Arn
+
+  DeployPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref DeployFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DeployRule.Arn
+
+  DeployFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: e2e-mlops-deploy
+      Description: Deploy an approved model version to the endpoint e2e-mlops
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt DeployRole.Arn
+      Environment:
+        Variables:
+          EXECUTION_ROLE: !GetAtt SageMakerExecutionRole.Arn
+      Code:
+        ZipFile: |
+          import os
+
+          import boto3
+
+          NAME = "e2e-mlops"  # the endpoint
+          sagemaker = boto3.client("sagemaker")
+
+
+          def handler(event, context):
+              """Put the approved model version on the endpoint: one ml.t2.medium, real time.
+              Approving an earlier version again goes back to it."""
+              package = event["detail"]
+              version = f"{NAME}-v{package['ModelPackageVersion']}"  # names model and config
+
+              endpoints = sagemaker.list_endpoints(NameContains=NAME)["Endpoints"]
+              exists = any(endpoint["EndpointName"] == NAME for endpoint in endpoints)
+              if exists:
+                  current = sagemaker.describe_endpoint(EndpointName=NAME)
+                  if current["EndpointConfigName"] == version:
+                      return f"{version} is already deployed"
+
+              # A version that was deployed before still has its model and config.
+              configs = sagemaker.list_endpoint_configs(NameContains=version)
+              names = [config["EndpointConfigName"] for config in configs["EndpointConfigs"]]
+              if version not in names:
+                  sagemaker.create_model(
+                      ModelName=version,
+                      ExecutionRoleArn=os.environ["EXECUTION_ROLE"],
+                      Containers=[{"ModelPackageName": package["ModelPackageArn"]}],
+                  )
+                  sagemaker.create_endpoint_config(
+                      EndpointConfigName=version,
+                      ProductionVariants=[
+                          {
+                              "VariantName": "main",
+                              "ModelName": version,
+                              "InstanceType": "ml.t2.medium",
+                              "InitialInstanceCount": 1,
+                          }
+                      ],
+                  )
+              # An existing endpoint moves to the new model without downtime.
+              deploy = sagemaker.update_endpoint if exists else sagemaker.create_endpoint
+              deploy(EndpointName=NAME, EndpointConfigName=version)
+              return f"Deploying {version}"
+
+  # The role of the deploy function: only the endpoint e2e-mlops and its models.
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: e2e-mlops-deploy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole # write its logs
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sagemaker:ListEndpoints
+                  - sagemaker:ListEndpointConfigs
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - sagemaker:DescribeModelPackage
+                  - sagemaker:CreateModel
+                  - sagemaker:CreateEndpointConfig
+                  - sagemaker:CreateEndpoint
+                  - sagemaker:UpdateEndpoint
+                  - sagemaker:DescribeEndpoint
+                Resource:
+                  - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:model-package/e2e-mlops/*"
+                  - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:model/e2e-mlops-*"
+                  - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint-config/e2e-mlops-*"
+                  - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/e2e-mlops"
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt SageMakerExecutionRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: sagemaker.amazonaws.com
 
 Outputs:
   DataBucketName:
