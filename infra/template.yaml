@@ -80,7 +80,6 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/AmazonSageMakerFullAccess
-        - arn:aws:iam::aws:policy/AmazonSageMakerFeatureStoreAccess
       Policies:
         # The managed policy only reaches buckets with "sagemaker" in the name.
         - PolicyName: data-bucket
@@ -96,7 +95,6 @@ Resources:
                 Action:
                   - s3:GetObject
                   - s3:PutObject
-                  - s3:DeleteObject
                 Resource: !Sub "${DataBucket.Arn}/*"
 
   # SageMaker Studio, only for viewing pipelines and models in the browser.
@@ -149,7 +147,7 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                # Pushes to main only: pull requests and forks get no AWS access.
+                # Runs on main only: pull requests, other branches and forks get no AWS access.
                 token.actions.githubusercontent.com:sub: !Sub "${GitHubSubjectPrefix}:ref:refs/heads/main"
       Policies:
         # pipeline.yml: upload the step scripts, update the pipeline, start a run.
@@ -161,31 +159,16 @@ Resources:
                 Action:
                   - sagemaker:CreatePipeline
                   - sagemaker:UpdatePipeline
-                  - sagemaker:DescribePipeline
                   - sagemaker:StartPipelineExecution
-                  - sagemaker:ListTags
-                  - sagemaker:AddTags
                 Resource:
                   - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/e2e-mlops"
                   - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/e2e-mlops/*"
               - Effect: Allow
-                Action:
-                  - s3:ListBucket
-                  - s3:GetBucketLocation
+                Action: s3:ListBucket # the SageMaker SDK checks that the bucket exists
                 Resource: !GetAtt DataBucket.Arn
               - Effect: Allow
-                Action:
-                  - s3:GetObject
-                  - s3:PutObject
+                Action: s3:PutObject
                 Resource: !Sub "${DataBucket.Arn}/e2e-mlops/*" # the step scripts
-              - Effect: Allow
-                Action: s3:ListAllMyBuckets # the SageMaker SDK lists the buckets
-                Resource: "*"
-              - Effect: Allow
-                Action:
-                  - iam:GetRole
-                  - iam:SimulatePrincipalPolicy # the SageMaker SDK checks the role
-                Resource: !GetAtt SageMakerExecutionRole.Arn
               # Hand the execution role to SageMaker, and to nothing else.
               - Effect: Allow
                 Action: iam:PassRole
@@ -241,28 +224,31 @@ Resources:
           sagemaker = boto3.client("sagemaker")
 
 
+          def found(describe, **name):
+              try:
+                  return describe(**name)
+              except sagemaker.exceptions.ClientError:  # it does not exist
+                  return None
+
+
           def handler(event, context):
               """Put the approved model version on the endpoint: one ml.t2.medium, real time.
               Approving an earlier version again goes back to it."""
               package = event["detail"]
               version = f"{NAME}-v{package['ModelPackageVersion']}"  # names model and config
 
-              endpoints = sagemaker.list_endpoints(NameContains=NAME)["Endpoints"]
-              exists = any(endpoint["EndpointName"] == NAME for endpoint in endpoints)
-              if exists:
-                  current = sagemaker.describe_endpoint(EndpointName=NAME)
-                  if current["EndpointConfigName"] == version:
-                      return f"{version} is already deployed"
+              endpoint = found(sagemaker.describe_endpoint, EndpointName=NAME)
+              if endpoint and endpoint["EndpointConfigName"] == version:
+                  return f"{version} is already deployed"
 
               # A version that was deployed before still has its model and config.
-              configs = sagemaker.list_endpoint_configs(NameContains=version)
-              names = [config["EndpointConfigName"] for config in configs["EndpointConfigs"]]
-              if version not in names:
+              if not found(sagemaker.describe_model, ModelName=version):
                   sagemaker.create_model(
                       ModelName=version,
                       ExecutionRoleArn=os.environ["EXECUTION_ROLE"],
                       Containers=[{"ModelPackageName": package["ModelPackageArn"]}],
                   )
+              if not found(sagemaker.describe_endpoint_config, EndpointConfigName=version):
                   sagemaker.create_endpoint_config(
                       EndpointConfigName=version,
                       ProductionVariants=[
@@ -275,7 +261,7 @@ Resources:
                       ],
                   )
               # An existing endpoint moves to the new model without downtime.
-              deploy = sagemaker.update_endpoint if exists else sagemaker.create_endpoint
+              deploy = sagemaker.update_endpoint if endpoint else sagemaker.create_endpoint
               deploy(EndpointName=NAME, EndpointConfigName=version)
               return f"Deploying {version}"
 
@@ -300,13 +286,10 @@ Resources:
             Statement:
               - Effect: Allow
                 Action:
-                  - sagemaker:ListEndpoints
-                  - sagemaker:ListEndpointConfigs
-                Resource: "*"
-              - Effect: Allow
-                Action:
                   - sagemaker:DescribeModelPackage
+                  - sagemaker:DescribeModel
                   - sagemaker:CreateModel
+                  - sagemaker:DescribeEndpointConfig
                   - sagemaker:CreateEndpointConfig
                   - sagemaker:CreateEndpoint
                   - sagemaker:UpdateEndpoint
@@ -324,9 +307,5 @@ Resources:
                     iam:PassedToService: sagemaker.amazonaws.com
 
 Outputs:
-  DataBucketName:
-    Value: !Ref DataBucket
-  SageMakerExecutionRoleArn:
-    Value: !GetAtt SageMakerExecutionRole.Arn
   GitHubActionsRoleArn:
     Value: !GetAtt GitHubActionsRole.Arn

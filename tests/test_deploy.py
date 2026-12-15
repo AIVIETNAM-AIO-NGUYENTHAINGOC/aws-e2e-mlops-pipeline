@@ -4,6 +4,7 @@ import runpy
 
 import botocore.client
 import yaml
+from botocore.exceptions import ClientError
 
 PACKAGE = "arn:aws:sagemaker:ap-southeast-1:123456789012:model-package/e2e-mlops/3"
 ROLE = "arn:aws:iam::123456789012:role/e2e-mlops-sagemaker-execution"
@@ -18,28 +19,21 @@ Template.add_multi_constructor(
 )
 
 
-def deploy(monkeypatch, tmp_path, number, serving=None, configs=()):
+def deploy(monkeypatch, tmp_path, number, serving=None, deployed=()):
     """Send the approval of a version to the function. `serving` is the endpoint's
-    current config and `configs` the ones that exist. Returns the calls that change something."""
+    current config and `deployed` the versions that have a model and a config.
+    Returns the calls that change something."""
     calls = []
 
     def fake_aws(client, operation, params):
         if operation.startswith(("Create", "Update")):
             calls.append((operation, params))
-        return {
-            "ListEndpoints": {
-                "Endpoints": [{"EndpointName": "e2e-mlops"}] if serving else []
-            },
-            "DescribeEndpoint": {"EndpointConfigName": serving},
-            "ListEndpointConfigs": {
-                "EndpointConfigs": [{"EndpointConfigName": name} for name in configs]
-            },
-        }.get(operation, {})
+        elif operation == "DescribeEndpoint" and serving:
+            return {"EndpointConfigName": serving}
+        elif not set(params.values()) & set(deployed):
+            raise ClientError({"Error": {"Code": "ValidationException"}}, operation)
+        return params  # a description of what exists
 
-    monkeypatch.delenv("AWS_PROFILE", raising=False)
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-southeast-1")
     monkeypatch.setenv("EXECUTION_ROLE", ROLE)
     monkeypatch.setattr(botocore.client.BaseClient, "_make_api_call", fake_aws)
     with open("infra/template.yaml") as f:
@@ -72,9 +66,8 @@ def test_first_approval_creates_the_endpoint(monkeypatch, tmp_path):
 
 
 def test_new_version_updates_the_endpoint(monkeypatch, tmp_path):
-    calls = deploy(
-        monkeypatch, tmp_path, 3, serving="e2e-mlops-v2", configs=["e2e-mlops-v2"]
-    )
+    deployed = ["e2e-mlops-v2", "e2e-mlops-v30"]
+    calls = deploy(monkeypatch, tmp_path, 3, "e2e-mlops-v2", deployed)
     assert [operation for operation, _ in calls] == [
         "CreateModel",
         "CreateEndpointConfig",
@@ -83,8 +76,8 @@ def test_new_version_updates_the_endpoint(monkeypatch, tmp_path):
 
 
 def test_going_back_reuses_the_old_model(monkeypatch, tmp_path):
-    configs = ["e2e-mlops-v2", "e2e-mlops-v3", "e2e-mlops-v30"]
-    calls = deploy(monkeypatch, tmp_path, 2, serving="e2e-mlops-v3", configs=configs)
+    deployed = ["e2e-mlops-v2", "e2e-mlops-v3"]
+    calls = deploy(monkeypatch, tmp_path, 2, "e2e-mlops-v3", deployed)
     assert calls == [
         (
             "UpdateEndpoint",
@@ -94,9 +87,5 @@ def test_going_back_reuses_the_old_model(monkeypatch, tmp_path):
 
 
 def test_version_already_deployed(monkeypatch, tmp_path):
-    assert (
-        deploy(
-            monkeypatch, tmp_path, 3, serving="e2e-mlops-v3", configs=["e2e-mlops-v3"]
-        )
-        == []
-    )
+    calls = deploy(monkeypatch, tmp_path, 3, "e2e-mlops-v3", ["e2e-mlops-v3"])
+    assert calls == []
