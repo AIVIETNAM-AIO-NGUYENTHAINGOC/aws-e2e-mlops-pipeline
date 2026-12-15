@@ -17,44 +17,50 @@ Not built yet: EventBridge triggers, monitoring and drift-triggered retraining. 
 |---|---|
 | **Data** | Amazon Reviews 2023 (McAuley Lab, UC San Diego), Books: user reviews and item metadata |
 | **Task** | Predict the next book a user will buy, return the top 10 |
-| **Model inputs** | User behavior profile, purchase history and last purchase, review signals, item popularity |
+| **Model inputs** | One-hot user, previous book and next book, the time of both interactions, the user's earlier books, and the categories, author and price range of both books. The layout follows TransFM with content features (see References) |
 | **Algorithm** | SageMaker built-in Factorization Machines |
 | **Metrics** | HR@10 and NDCG@10, compared with a "most popular books" baseline |
 
 ### Dataset
 
-The official 5-core set keeps users and books with at least 5 interactions. To fit a demo, this project keeps the most recent 3 years and applies 5-core again to what is left.
+The official 5-core set keeps users and books with at least 5 interactions. To fit a demo, this project keeps the most recent 2 years and then keeps only users and books with at least 10 interactions in that window (10-core).
 
 | | Users | Books | Interactions |
 |---|---:|---:|---:|
 | Official 5-core (1996 to 2023) | 776,370 | 495,063 | 9,488,297 |
-| Last 3 years | 272,675 | 195,935 | 1,259,831 |
-| Last 3 years, 5-core applied again | 43,194 | 38,075 | 583,999 |
+| Last 2 years | 186,213 | 140,126 | 711,615 |
+| Last 2 years, 10-core | 3,442 | 3,064 | 70,207 |
 
-The last row is what the pipeline uses: three Parquet files, 174 MB in total.
+The last row is what the pipeline uses: three Parquet files, 26 MB in total.
 
 ### Pipeline stages
 
 | # | Stage | Services | What it does | Status |
 |---|---|---|---|---|
 | 1 | Sources | Python script, S3 | Download, filter, upload Parquet to `raw/` | Built |
-| 2 | Preprocess | SageMaker Processing | Drop incomplete rows, invalid ratings and duplicates, write clean Parquet to `processed/` | Built |
-| 3 | Features | SageMaker Processing, Feature Store | Build user and item features, sample negatives, split by time, write sparse RecordIO-protobuf | Planned |
-| 4 | Training | SageMaker Training | Train Factorization Machines as a binary classifier | Planned |
-| 5 | Evaluation | SageMaker Processing | Compute HR@10 and NDCG@10, compare with the popularity baseline | Planned |
-| 6 | Registry | Model Registry | Register the model version, pending manual approval | Planned |
-| 7 | Deployment | SageMaker endpoint, Batch Transform | Serve the approved model | Planned |
+| 2 | Validate | SageMaker Processing | Keep rows with a valid user, book, rating and timestamp, drop duplicates, write clean Parquet to `processed/` | Built |
+| 3 | Features | SageMaker Processing | Build (user, previous book, next book) triples, one-hot encode each part and add the time of both interactions, the user's earlier books and the categories, author and price range of both books, split each user's history into train, validation (second-to-last) and test (last), sample one random book per triple as a negative, write sparse RecordIO-protobuf to `features/` | Built |
+| 4 | Tuning | SageMaker Automatic Model Tuning | Train the built-in Factorization Machines 20 times as a binary classifier, each on one `ml.m5.large` with other hyperparameters, and keep the model with the lowest log loss on the validation set in `model/` | Built |
+| 5 | Evaluation | SageMaker Processing | Rank all books for every test user, compute HR@10 and NDCG@10, compare with the popularity baseline, write `evaluation/evaluation.json` | Built |
+| 6 | Registry | Model Registry | If the model beats the popularity baseline, register it as a new version of the model group `e2e-mlops`, pending manual approval | Built |
+| 7 | Deployment | EventBridge, Lambda, SageMaker real-time endpoint | When a person approves a model version in the Model Registry, a Lambda function puts it on the endpoint `e2e-mlops` (one `ml.t2.medium`): a user id in, the 10 best books out | Built, not yet run |
 | 8 | Monitoring | Model Monitor, CloudWatch | Detect drift, trigger retraining | Later |
 
 ## Repository layout
 
 ```
-scripts/prepare_dataset.py   download the dataset, keep 3 years, apply 5-core, write Parquet, upload to S3
-pipeline/pipeline.py         create or update the SageMaker pipeline and start a run
-pipeline/preprocess.py       preprocessing step, runs inside a SageMaker Processing job
-infra/template.yaml          CloudFormation: data bucket, SageMaker role, GitHub Actions role
+scripts/prepare_dataset.py   download the dataset, keep 2 years, apply 10-core, write Parquet, upload to S3
+pipeline/pipeline.py         create or update the SageMaker pipeline; with --start, also start a run
+pipeline/inference.py        code of the endpoint: a user id in, the 10 best books out
+pipeline/validate.py         validation step, runs inside a SageMaker Processing job
+pipeline/features.py         features step, runs inside a SageMaker Processing job
+pipeline/train.py            stand-in for the training step: a myFM Factorization Machine, for the tests
+pipeline/evaluate.py         evaluation step, runs inside a SageMaker Processing job; also packs the endpoint's model
+infra/template.yaml          CloudFormation: data bucket, roles, Model Registry group, deploy rule and function
 requirements.txt             pinned dependencies
-.github/workflows/ci.yml     CI: ruff on every push to main and every pull request
+tests/                       run the step scripts on a small made-up dataset, build the pipeline definition
+.github/workflows/ci.yml     CI: ruff and pytest on every push to main and every pull request
+.github/workflows/pipeline.yml   update the pipeline on a push to main; start a run when started by hand
 ```
 
 One CloudFormation stack, `e2e-mlops`, creates:
@@ -64,7 +70,9 @@ One CloudFormation stack, `e2e-mlops`, creates:
 | Bucket `e2e-mlops-<account-id>-<region>` | All data and artifacts. Versioned, private, encrypted |
 | Role `e2e-mlops-sagemaker-execution` | The role SageMaker jobs run as |
 | SageMaker domain `e2e-mlops`, user `default` | SageMaker Studio, for viewing pipelines and models in the browser |
-| Role `e2e-mlops-github-actions` | The role GitHub Actions assumes through OIDC, trusted only for `main` of this repository. It has no permissions until the CD workflow is added |
+| Model Registry group `e2e-mlops` | Holds every model version the pipeline registers |
+| Role `e2e-mlops-github-actions` | The role GitHub Actions assumes through OIDC, trusted only for `main` of this repository. It can update and start the pipeline, nothing else |
+| EventBridge rule and Lambda function `e2e-mlops-deploy`, role `e2e-mlops-deploy` | Deploy a model version to the endpoint `e2e-mlops` when it is approved in the Model Registry |
 
 ## Setup
 
@@ -111,6 +119,20 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
+
+Run the checks that CI runs. They need no AWS account:
+
+```bash
+ruff check .
+pytest
+```
+
+| Test file | What it checks |
+|---|---|
+| `tests/test_steps.py` | The step scripts run from start to finish on a small made-up dataset: invalid rows are removed, each user is split into train, validation and test, the RecordIO files hold the same vectors as the `.npz` files, and the evaluation report is complete. Training uses `pipeline/train.py`, because the built-in algorithm runs only on SageMaker |
+| `tests/test_pipeline.py` | The pipeline definition builds without AWS, with the steps in order, the training channels in the right folders, and registration only when the model beats the baseline |
+
+These tests show that the code runs. They say nothing about the quality of the model: that is the job of the pipeline.
 
 ### 2. Sign in to AWS
 
@@ -168,15 +190,15 @@ The script downloads three files into `data/download/` over parallel connections
 | Raw reviews | 6.2 GB |
 | Item metadata | 4.9 GB |
 
-It then keeps the last 3 years, applies 5-core again, and writes the result to `data/processed/`:
+It then keeps the last 2 years, applies 10-core, and writes the result to `data/processed/`:
 
 | File | Rows | Size | Content |
 |---|---:|---:|---|
-| `interactions.parquet` | 583,999 | 6 MB | `user_id`, `parent_asin`, `rating`, `timestamp` |
-| `reviews.parquet` | 583,999 | 164 MB | Review title and text, helpful votes, verified-purchase flag |
-| `items.parquet` | 38,075 | 3 MB | Title, categories, price, store, ratings, details |
+| `interactions.parquet` | 70,207 | 0.8 MB | `user_id`, `parent_asin`, `rating`, `timestamp` |
+| `reviews.parquet` | 70,207 | 25 MB | Review title and text, helpful votes, verified-purchase flag |
+| `items.parquet` | 3,064 | 0.3 MB | Title, categories, price, store, ratings, details |
 
-A file that already exists is not rebuilt, so delete `data/processed/` to start over. `--years` changes the size of the window.
+A file that already exists is not rebuilt, so delete `data/processed/` to start over. `--years` and `--k` change the window and the core size.
 
 Upload the result to `raw/` in the data bucket:
 
@@ -187,10 +209,26 @@ python scripts/prepare_dataset.py --upload
 ### 5. Run the pipeline
 
 ```bash
-python pipeline/pipeline.py
+python pipeline/pipeline.py --start
 ```
 
-The script creates the SageMaker pipeline `e2e-mlops` (or updates it) and starts a run. The pipeline has one step so far, `Preprocess`, which reads `raw/`, cleans the three tables and writes them to `processed/`. It runs on one `ml.t3.medium` instance and takes about 3 minutes.
+The script creates the SageMaker pipeline `e2e-mlops` (or updates it) and, with `--start`, starts a run. It has six steps so far. The processing steps run on one `ml.t3.medium` instance, the training jobs of the tuning step on one `ml.m5.large` each, 4 at a time:
+
+| Step | Reads | Writes |
+|---|---|---|
+| `Validate` | `raw/` | `processed/`: the three tables, valid rows only |
+| `Features` | `processed/` | `features/`: `train/` and `validation/` in RecordIO-protobuf, the same vectors as `.npz` and the triples as Parquet, the user and book index tables, the held-out test interactions with their vectors (`test.npz`, `candidates.npz`), and `meta.json` with the vector size |
+| `Tune` | `features/train/`, `features/validation/` | `model/<job name>/output/model.tar.gz` for each of the 20 training jobs; the best one is the model |
+| `Evaluate` | `features/`, `model/` | `evaluation/`: `evaluation.json` with the metrics of the model and of the popularity baseline, and `lift`, the HR@10 of the model divided by that of the baseline |
+| `BeatsBaseline` | `evaluation.json` | Nothing. The run goes on only if `lift` is above 1 |
+| `Register` | `model.tar.gz` packed by `Evaluate`: the scoring matrices and `inference.py` | A new version in the Model Registry group `e2e-mlops`, with status `PendingManualApproval` |
+
+GitHub Actions does the same: the workflow `Pipeline` updates the pipeline on every push to `main` that changes `pipeline/`, and starts a run when it is started by hand (Actions, Pipeline, Run workflow). It signs in to AWS as the role `e2e-mlops-github-actions`; store the ARN of that role once as a repository variable:
+
+```bash
+gh variable set AWS_ROLE_ARN --body "$(aws cloudformation describe-stacks --stack-name e2e-mlops \
+  --query 'Stacks[0].Outputs[?OutputKey==`GitHubActionsRoleArn`].OutputValue' --output text)"
+```
 
 Follow the run in SageMaker Studio: in the SageMaker AI console open Domains, `e2e-mlops`, User profiles, launch Studio for `default`, then choose Pipelines. Or from the CLI:
 
@@ -201,7 +239,26 @@ aws sagemaker list-pipeline-executions --pipeline-name e2e-mlops \
 
 New accounts often have a quota of 0 for larger Processing instances. If the step fails with a service limit error, request an increase in Service Quotas or change `instance_type` in `pipeline/pipeline.py`.
 
-The later stages (features onward) are not built yet. Their setup steps will be added here as they land.
+The later stages (registry onward) are not built yet. Their setup steps will be added here as they land.
+
+### 6. Approve a model and call the endpoint
+
+A run that beats the baseline registers a model version with the status `PendingManualApproval`. Approve it in Studio (Models, Registered models, `e2e-mlops`), or from the CLI:
+
+```bash
+aws sagemaker update-model-package --model-approval-status Approved --model-package-arn \
+  "$(aws sagemaker list-model-packages --model-package-group-name e2e-mlops \
+  --query 'ModelPackageSummaryList[0].ModelPackageArn' --output text)"
+```
+
+The approval starts the Lambda function `e2e-mlops-deploy`, which puts that version on the endpoint `e2e-mlops`. The first time, the endpoint takes a few minutes to start. Then ask it for the 10 best books of a user:
+
+```bash
+aws sagemaker-runtime invoke-endpoint --endpoint-name e2e-mlops --content-type application/json \
+  --cli-binary-format raw-in-base64-out --body '{"user_id": "<a user_id of the dataset>"}' /dev/stdout
+```
+
+The endpoint is one `ml.t2.medium` that runs, and costs, until it is deleted. To go back to an earlier version, set it to `Rejected` and then to `Approved` again.
 
 ## Clean up: delete everything
 
@@ -216,7 +273,19 @@ BUCKET=e2e-mlops-$(aws sts get-caller-identity --query Account --output text)-$(
 aws s3api delete-objects --bucket "$BUCKET" --delete "$(aws s3api list-object-versions --bucket "$BUCKET" \
   --query '{Objects: [Versions, DeleteMarkers][].{Key: Key, VersionId: VersionId}}' --output json)"
 
-# 2. Delete the pipeline (it is created by pipeline/pipeline.py, not by the stack) and the stack.
+# 2. Delete what the runs created: the endpoint with its models, and the model versions.
+aws sagemaker delete-endpoint --endpoint-name e2e-mlops
+for name in $(aws sagemaker list-endpoint-configs --name-contains e2e-mlops-v \
+  --query 'EndpointConfigs[].EndpointConfigName' --output text); do
+  aws sagemaker delete-endpoint-config --endpoint-config-name "$name"
+  aws sagemaker delete-model --model-name "$name"
+done
+for arn in $(aws sagemaker list-model-packages --model-package-group-name e2e-mlops \
+  --query 'ModelPackageSummaryList[].ModelPackageArn' --output text); do
+  aws sagemaker delete-model-package --model-package-name "$arn"
+done
+
+# 3. Delete the pipeline (it is created by pipeline/pipeline.py, not by the stack) and the stack.
 aws sagemaker delete-pipeline --pipeline-name e2e-mlops
 aws cloudformation delete-stack --stack-name e2e-mlops
 aws cloudformation wait stack-delete-complete --stack-name e2e-mlops
@@ -228,6 +297,10 @@ The stack deletes the GitHub OIDC provider if it created it. If other projects i
 
 On your machine, `data/download/` holds 11 GB that is only needed to rebuild the dataset with other settings: `rm -rf data/download`.
 
-## Data source
+## References
 
 Hou et al., *Bridging Language and Items for Retrieval and Recommendation*, 2024. [Amazon Reviews 2023](https://amazon-reviews-2023.github.io/), McAuley Lab, UC San Diego.
+
+Pasricha and McAuley, *Translation-based Factorization Machines for Sequential Recommendation*, RecSys 2018. [PDF](https://cseweb.ucsd.edu/~jmcauley/pdfs/recsys18a.pdf). The input vector (user, previous book, next book, time, content features), one sampled negative per interaction, and ratings treated as positive feedback follow this paper.
+
+Pan, Liang and Xiong, *Two-Sided State-Space Models for Sequential Recommendation with Non-Random Multimodal Review Feedback*, 2026. [arXiv:2609.00165](https://arxiv.org/abs/2609.00165). The validity checks and the leave-last-two-out split follow this paper.
