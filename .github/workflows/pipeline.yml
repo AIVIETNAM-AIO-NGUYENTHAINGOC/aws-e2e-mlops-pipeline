@@ -1,18 +1,18 @@
 name: Pipeline
 
 # A push to main that changes the pipeline updates it on SageMaker and starts a run
-# (11 training jobs). "Run workflow" on GitHub does the same without a push.
+# (10 training jobs). "Run workflow" on GitHub does the same without a push.
 on:
   push:
     branches: [main]
-    paths: [pipeline/**, requirements.txt]
+    paths: [pipeline/**]
   workflow_dispatch:
 
 permissions:
   id-token: write # sign in to AWS through OIDC, no stored keys
   contents: read
 
-concurrency: pipeline
+concurrency: pipeline # one update at a time. Runs on SageMaker share S3 folders: wait for one to end before the next push
 
 jobs:
   pipeline:
@@ -23,12 +23,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - uses: aws-actions/configure-aws-credentials@v6
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - uses: aws-actions/configure-aws-credentials@v6 # after pip: no credentials for install code
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ap-southeast-1
           mask-aws-account-id: true # the logs of a public repository are public
-      - name: Install dependencies
-        run: pip install -r requirements.txt
       - name: Update the pipeline and start a run
         run: python pipeline/pipeline.py --start

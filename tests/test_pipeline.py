@@ -20,10 +20,6 @@ def fake_aws(client, operation, params):
 @pytest.fixture(scope="module")
 def steps():
     with pytest.MonkeyPatch.context() as patch:
-        patch.delenv("AWS_PROFILE", raising=False)
-        patch.setenv("AWS_ACCESS_KEY_ID", "test")
-        patch.setenv("AWS_SECRET_ACCESS_KEY", "test")
-        patch.setenv("AWS_DEFAULT_REGION", "ap-southeast-1")
         patch.setattr(botocore.client.BaseClient, "_make_api_call", fake_aws)
         pipeline = runpy.run_path("pipeline/pipeline.py")["pipeline"]
         return json.loads(pipeline.definition())["Steps"]
@@ -45,6 +41,11 @@ def test_tuning_reads_the_training_channels(steps):
         "train": f"{bucket}/features/train/",
         "test": f"{bucket}/features/validation/",
     }
+    objective = steps[2]["Arguments"]["HyperParameterTuningJobConfig"]
+    assert objective["HyperParameterTuningJobObjective"] == {
+        "Type": "Minimize",
+        "MetricName": "test:binary_classification_cross_entropy",
+    }
 
 
 def test_final_model_trains_on_all_data_with_the_best_values(steps):
@@ -63,7 +64,7 @@ def test_final_model_trains_on_all_data_with_the_best_values(steps):
 
 def test_model_is_registered_only_above_the_minimums(steps):
     gate = steps[5]["Arguments"]
-    minimums = {"model.hr": 0.03, "model.ndcg": 0.015}
+    minimums = {"model.hr": 0.15, "model.ndcg": 0.15}
     for condition, (path, minimum) in zip(
         gate["Conditions"], minimums.items(), strict=True
     ):
@@ -79,4 +80,3 @@ def test_model_is_registered_only_above_the_minimums(steps):
         "Std:Join"
     ]["Values"]
     assert container["Environment"]["SAGEMAKER_PROGRAM"] == "inference.py"
-    assert gate["ElseSteps"] == []

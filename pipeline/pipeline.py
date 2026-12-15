@@ -100,19 +100,21 @@ features = processing_step(
     property_files=[meta],
 )
 
-# The built-in Factorization Machines algorithm, as a binary classifier.
 feature_dim = JsonGet(
     step_name=features.name, property_file=meta, json_path="feature_dim"
 )
 
 
 def trainer(**hyperparameters):
+    """The built-in Factorization Machines algorithm, as a binary classifier."""
     return ModelTrainer(
         training_image=image_uris.retrieve("factorization-machines", region),
         role=role,
         compute=Compute(instance_type="ml.m5.large", instance_count=1),
         hyperparameters={
-            "feature_dim": Join(on="", values=[feature_dim]),  # they are text
+            "feature_dim": Join(
+                on="", values=[feature_dim]
+            ),  # as text, like every hyperparameter
             "num_factors": 64,
             "predictor_type": "binary_classifier",
             "mini_batch_size": 1000,
@@ -131,12 +133,12 @@ def channel(name, folder):
     )
 
 
-# 10 training jobs, 5 at a time, each with other values from these ranges. The best one
+# 9 training jobs, 3 at a time, each with other values from these ranges. The best one
 # has the lowest cross entropy (log loss) on the validation set.
 rate = {"min_value": 1e-4, "max_value": 0.1, "scaling_type": "Logarithmic"}
 decay = {"min_value": 1e-6, "max_value": 0.1, "scaling_type": "Logarithmic"}
 ranges = {
-    "epochs": IntegerParameter(5, 100),
+    "epochs": IntegerParameter(5, 20),
     "factors_lr": ContinuousParameter(**rate),  # learning rates
     "linear_lr": ContinuousParameter(**rate),
     "factors_wd": ContinuousParameter(**decay),  # weight decay (regularization)
@@ -147,8 +149,8 @@ tuner = HyperparameterTuner(
     objective_metric_name="test:binary_classification_cross_entropy",
     objective_type="Minimize",
     hyperparameter_ranges=ranges,
-    max_jobs=10,
-    max_parallel_jobs=5,
+    max_jobs=9,
+    max_parallel_jobs=3,
 )
 tune = TuningStep(
     name="Tune",
@@ -213,9 +215,8 @@ register = ModelStep(
 
 
 # Quality gate: a model is registered only if it reaches both minimums on the test set.
-# They sit well above the popularity baseline (HR@10 0.012, NDCG@10 0.006) and below
-# what an untuned model reached (0.051 and 0.026), so only a broken model fails.
-minimums = {"hr": 0.03, "ndcg": 0.015}
+# The popularity baseline reaches HR@10 0.012 and NDCG@10 0.006.
+minimums = {"hr": 0.15, "ndcg": 0.15}
 check = ConditionStep(
     name="Evaluation",
     conditions=[
