@@ -1,0 +1,34 @@
+name: Pipeline
+
+# A push to main only updates the pipeline definition on SageMaker.
+# "Run workflow" on GitHub also starts a run (20 training jobs).
+on:
+  push:
+    branches: [main]
+    paths: [pipeline/**, requirements.txt]
+  workflow_dispatch:
+
+permissions:
+  id-token: write # sign in to AWS through OIDC, no stored keys
+  contents: read
+
+concurrency: pipeline
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-southeast-1
+          mask-aws-account-id: true # the logs of a public repository are public
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Update the pipeline
+        run: python pipeline/pipeline.py ${{ github.event_name == 'workflow_dispatch' && '--start' || '' }}
