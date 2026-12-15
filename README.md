@@ -60,7 +60,7 @@ infra/template.yaml          CloudFormation: data bucket, roles, Model Registry 
 requirements.txt             pinned dependencies
 tests/                       run the step scripts on a small made-up dataset, build the pipeline definition
 .github/workflows/ci.yml     CI: ruff and pytest on every push to main and every pull request
-.github/workflows/pipeline.yml   update the pipeline on a push to main; start a run when started by hand
+.github/workflows/pipeline.yml   on a push to main that changes pipeline/: update the pipeline and start a run
 ```
 
 One CloudFormation stack, `e2e-mlops`, creates:
@@ -224,7 +224,7 @@ The script creates the SageMaker pipeline `e2e-mlops` (or updates it) and, with 
 | `Evaluation` | `evaluation.json` | Nothing. The run goes on only if the model reaches HR@10 of 0.03 and NDCG@10 of 0.015 on the test set |
 | `Register` | `model.tar.gz` packed by `Evaluate`: the scoring matrices and `inference.py` | A new version in the Model Registry group `e2e-mlops`, with status `PendingManualApproval` |
 
-GitHub Actions does the same: the workflow `Pipeline` updates the pipeline on every push to `main` that changes `pipeline/`, and starts a run when it is started by hand (Actions, Pipeline, Run workflow). It signs in to AWS with OIDC as the role `e2e-mlops-github-actions`, so GitHub stores no AWS secrets. It only needs to know which role to assume. Save the role ARN as a repository variable:
+GitHub Actions does the same: the workflow `Pipeline` updates the pipeline and starts a run on every push to `main` that changes `pipeline/`, and when it is started by hand (Actions, Pipeline, Run workflow). It signs in to AWS with OIDC as the role `e2e-mlops-github-actions`, so GitHub stores no AWS secrets. It only needs to know which role to assume. Save the role ARN as a repository variable:
 
 ```bash
 gh variable set AWS_ROLE_ARN --repo <owner>/<repo> --body "$(aws cloudformation describe-stacks \
