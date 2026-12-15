@@ -184,7 +184,7 @@ evaluate = processing_step(
     {
         "features": f"s3://{bucket}/features",
         "model": train.properties.ModelArtifacts.S3ModelArtifacts,
-        "code": "pipeline/inference.py",
+        "inference": "pipeline/inference.py",  # "code" is the name of the step script
     },
     evaluation,
     property_files=[report],

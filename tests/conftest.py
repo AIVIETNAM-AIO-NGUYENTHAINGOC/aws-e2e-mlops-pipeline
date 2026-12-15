@@ -64,11 +64,13 @@ def raw_tables(rng):
 def out(tmp_path_factory):
     """The folder holding raw/ and the output folder of every step."""
     root = tmp_path_factory.mktemp("processing")
-    for folder in ["raw", "code", *STEPS.values()]:
+    for folder in ["raw", "inference", *STEPS.values()]:
         (root / folder).mkdir()
     for name, table in raw_tables(np.random.default_rng(0)).items():
         table.to_parquet(root / "raw" / f"{name}.parquet", index=False)
-    shutil.copy("pipeline/inference.py", root / "code")  # the evaluation step packs it
+    shutil.copy(
+        "pipeline/inference.py", root / "inference"
+    )  # the evaluation step packs it
     for step, folder in STEPS.items():
         # The scripts use the fixed folders of a Processing job: point them at root.
         code = Path(f"pipeline/{step}.py").read_text()

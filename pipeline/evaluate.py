@@ -18,7 +18,7 @@ from scipy.sparse import csr_matrix, load_npz
 
 FEATURES = "/opt/ml/processing/input/features"
 MODEL = "/opt/ml/processing/input/model"
-CODE = "/opt/ml/processing/input/code"
+INFERENCE = "/opt/ml/processing/input/inference"
 OUT = "/opt/ml/processing/output"
 K = 10
 
@@ -138,5 +138,5 @@ np.savez(
 )
 with tarfile.open(f"{OUT}/model.tar.gz", "w:gz") as tar:
     tar.add(f"{OUT}/model.npz", "model.npz")
-    tar.add(f"{CODE}/inference.py", "code/inference.py")
+    tar.add(f"{INFERENCE}/inference.py", "code/inference.py")
 os.remove(f"{OUT}/model.npz")

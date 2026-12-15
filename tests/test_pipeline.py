@@ -56,10 +56,12 @@ def test_final_model_trains_on_all_data_with_the_best_values(steps):
     assert job["HyperParameters"]["epochs"] == {"Get": f"{best}['epochs']"}
     assert job["HyperParameters"]["factors_lr"] == {"Get": f"{best}['factors_lr']"}
     assert job["HyperParameters"]["num_factors"] == "64"
-    model = steps[4]["Arguments"]["ProcessingInputs"]
-    assert {"Get": "Steps.Train.ModelArtifacts.S3ModelArtifacts"} in [
-        source["S3Input"]["S3Uri"] for source in model
-    ]
+    sources = {
+        source["InputName"]: source["S3Input"]["S3Uri"]
+        for source in steps[4]["Arguments"]["ProcessingInputs"]
+    }
+    assert sources["model"] == {"Get": "Steps.Train.ModelArtifacts.S3ModelArtifacts"}
+    assert len(sources) == 4  # SageMaker refuses two inputs with one name
 
 
 def test_model_is_registered_only_above_the_minimums(steps):
