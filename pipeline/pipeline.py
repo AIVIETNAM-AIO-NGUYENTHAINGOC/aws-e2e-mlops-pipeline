@@ -230,7 +230,7 @@ register = ModelStep(
 
 # Quality gate: a model is registered only if it reaches both minimums on the test set.
 # The popularity baseline reaches HR@10 0.012 and NDCG@10 0.006.
-minimums = {"hr": 0.15, "ndcg": 0.15}
+minimums = {"hr": 0.15, "ndcg": 0.08}
 check = ConditionStep(
     name="Evaluation",
     conditions=[

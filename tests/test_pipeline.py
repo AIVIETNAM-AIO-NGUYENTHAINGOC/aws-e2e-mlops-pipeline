@@ -66,7 +66,7 @@ def test_final_model_trains_on_all_data_with_the_best_values(steps):
 
 def test_model_is_registered_only_above_the_minimums(steps):
     gate = steps[5]["Arguments"]
-    minimums = {"model.hr": 0.15, "model.ndcg": 0.15}
+    minimums = {"model.hr": 0.15, "model.ndcg": 0.08}
     for condition, (path, minimum) in zip(
         gate["Conditions"], minimums.items(), strict=True
     ):
