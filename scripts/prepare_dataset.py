@@ -1,7 +1,7 @@
 """Prepare the Amazon Reviews 2023 (Books) dataset for the pipeline.
 
 Downloads the official 5-core ratings, the raw reviews and the item metadata, keeps the
-last N years, re-applies 5-core, and writes three Parquet files to data/processed/.
+last N years, applies k-core again, and writes three Parquet files to data/processed/.
 A file that already exists is not rebuilt. --upload pushes the files to S3.
 """
 
@@ -124,9 +124,9 @@ def to_price(value) -> float | None:
         return None
 
 
-def build_interactions(years: int) -> pd.DataFrame:
+def build_interactions(years: int, k: int) -> pd.DataFrame:
     df = pd.read_csv(download("Books.5core.csv.gz"))
-    df = k_core(recent_window(df, years), 5)
+    df = k_core(recent_window(df, years), k)
     users, items = df["user_id"].nunique(), df["parent_asin"].nunique()
     print(f"{users:,} users, {items:,} items, {len(df):,} interactions")
     return df.sort_values(["user_id", "timestamp"])
@@ -154,7 +154,9 @@ def build_items(interactions: pd.DataFrame) -> pd.DataFrame:
             row = {col: rec.get(col) for col in ITEM_COLUMNS}
             row["price"] = to_price(row["price"])
             # Keys vary per item, so details is stored as a JSON string.
-            row["details"] = orjson.dumps(row["details"]).decode() if row["details"] else None
+            row["details"] = (
+                orjson.dumps(row["details"]).decode() if row["details"] else None
+            )
             rows.append(row)
     return pd.DataFrame(rows)
 
@@ -182,11 +184,16 @@ def upload(files: list[Path]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--years", type=int, default=3, help="size of the recent window")
+    parser.add_argument(
+        "--years", type=int, default=2, help="size of the recent window"
+    )
+    parser.add_argument(
+        "--k", type=int, default=10, help="minimum interactions per user and book"
+    )
     parser.add_argument("--upload", action="store_true", help="push the outputs to S3")
     args = parser.parse_args()
 
-    files = [save("interactions", lambda: build_interactions(args.years))]
+    files = [save("interactions", lambda: build_interactions(args.years, args.k))]
     interactions = pd.read_parquet(files[0])
     files.append(save("reviews", lambda: build_reviews(interactions)))
     files.append(save("items", lambda: build_items(interactions)))
