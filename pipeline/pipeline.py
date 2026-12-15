@@ -1,11 +1,14 @@
-"""Create or update the SageMaker pipeline, then start one run.
+"""Create or update the SageMaker pipeline. With --start, also start one run.
 
 export AWS_PROFILE=aws-e2e-mlops
-python pipeline/pipeline.py
+python pipeline/pipeline.py --start
 """
+
+import sys
 
 import boto3
 from sagemaker.core import image_uris
+from sagemaker.core.parameter import ContinuousParameter, IntegerParameter
 from sagemaker.core.processing import ScriptProcessor
 from sagemaker.core.shapes import (
     ProcessingInput,
@@ -13,9 +16,19 @@ from sagemaker.core.shapes import (
     ProcessingS3Input,
     ProcessingS3Output,
 )
+from sagemaker.core.workflow.conditions import ConditionGreaterThan
+from sagemaker.core.workflow.execution_variables import ExecutionVariables
+from sagemaker.core.workflow.functions import Join, JsonGet
 from sagemaker.core.workflow.pipeline_context import PipelineSession
+from sagemaker.core.workflow.properties import PropertyFile
+from sagemaker.mlops.workflow.condition_step import ConditionStep
+from sagemaker.mlops.workflow.model_step import ModelStep
 from sagemaker.mlops.workflow.pipeline import Pipeline
-from sagemaker.mlops.workflow.steps import ProcessingStep
+from sagemaker.mlops.workflow.steps import ProcessingStep, TuningStep
+from sagemaker.serve.model_builder import ModelBuilder
+from sagemaker.train import ModelTrainer
+from sagemaker.train.configs import Compute, InputData, OutputDataConfig
+from sagemaker.train.tuner import HyperparameterTuner
 
 boto_session = boto3.Session()
 region = boto_session.region_name
@@ -33,35 +46,169 @@ processor = ScriptProcessor(
     instance_count=1,
     sagemaker_session=session,
 )
-preprocess = ProcessingStep(
-    name="Preprocess",
-    step_args=processor.run(
-        code="pipeline/preprocess.py",
+
+
+def processing_step(name, code, sources, destination, **options):
+    """A step that runs `code`. Each source (name: S3 location or local file) is put in
+    /opt/ml/processing/input/<name>; /opt/ml/processing/output is uploaded to destination."""
+    return ProcessingStep(
+        name=name,
+        step_args=processor.run(
+            code=code,
+            inputs=[
+                ProcessingInput(
+                    input_name=source,
+                    s3_input=ProcessingS3Input(
+                        s3_uri=location,
+                        s3_data_type="S3Prefix",
+                        s3_input_mode="File",
+                        local_path=f"/opt/ml/processing/input/{source}",
+                    ),
+                )
+                for source, location in sources.items()
+            ],
+            outputs=[
+                ProcessingOutput(
+                    output_name="output",
+                    s3_output=ProcessingS3Output(
+                        s3_uri=destination,
+                        s3_upload_mode="EndOfJob",
+                        local_path="/opt/ml/processing/output",
+                    ),
+                )
+            ],
+        ),
+        **options,
+    )
+
+
+validate = processing_step(
+    "Validate",
+    "pipeline/validate.py",
+    {"raw": f"s3://{bucket}/raw"},
+    f"s3://{bucket}/processed",
+)
+
+# Training needs the length of the input vector, which the features step writes to meta.json.
+meta = PropertyFile(name="meta", output_name="output", path="meta.json")
+features = processing_step(
+    "Features",
+    "pipeline/features.py",
+    {"processed": f"s3://{bucket}/processed"},
+    f"s3://{bucket}/features",
+    depends_on=[validate],
+    property_files=[meta],
+)
+
+# The built-in Factorization Machines algorithm, as a binary classifier.
+feature_dim = JsonGet(
+    step_name=features.name, property_file=meta, json_path="feature_dim"
+)
+trainer = ModelTrainer(
+    training_image=image_uris.retrieve("factorization-machines", region),
+    role=role,
+    compute=Compute(instance_type="ml.m5.large", instance_count=1),
+    hyperparameters={
+        "feature_dim": Join(on="", values=[feature_dim]),  # hyperparameters are text
+        "num_factors": 64,
+        "predictor_type": "binary_classifier",
+        "mini_batch_size": 1000,
+    },
+    output_data_config=OutputDataConfig(s3_output_path=f"s3://{bucket}/model"),
+    sagemaker_session=session,
+)
+
+# 20 training jobs, 4 at a time, each with other values from these ranges. The best one
+# has the lowest cross entropy (log loss) on the validation set.
+rate = {"min_value": 1e-4, "max_value": 0.1, "scaling_type": "Logarithmic"}
+decay = {"min_value": 1e-6, "max_value": 0.1, "scaling_type": "Logarithmic"}
+tuner = HyperparameterTuner(
+    model_trainer=trainer,
+    objective_metric_name="test:binary_classification_cross_entropy",
+    objective_type="Minimize",
+    hyperparameter_ranges={
+        "epochs": IntegerParameter(5, 100),
+        "factors_lr": ContinuousParameter(**rate),  # learning rates
+        "linear_lr": ContinuousParameter(**rate),
+        "factors_wd": ContinuousParameter(**decay),  # weight decay (regularization)
+        "linear_wd": ContinuousParameter(**decay),
+    },
+    max_jobs=20,
+    max_parallel_jobs=4,
+)
+tune = TuningStep(
+    name="Tune",
+    step_args=tuner.tune(
         inputs=[
-            ProcessingInput(
-                input_name="raw",
-                s3_input=ProcessingS3Input(
-                    s3_uri=f"s3://{bucket}/raw",
-                    s3_data_type="S3Prefix",
-                    s3_input_mode="File",
-                    local_path="/opt/ml/processing/input",
-                ),
+            InputData(
+                channel_name=channel,
+                data_source=f"s3://{bucket}/features/{folder}/",  # / keeps out train.npz
+                content_type="application/x-recordio-protobuf",
             )
-        ],
-        outputs=[
-            ProcessingOutput(
-                output_name="processed",
-                s3_output=ProcessingS3Output(
-                    s3_uri=f"s3://{bucket}/processed",
-                    s3_upload_mode="EndOfJob",
-                    local_path="/opt/ml/processing/output",
-                ),
-            )
-        ],
+            for channel, folder in [("train", "train"), ("test", "validation")]
+        ]
+    ),
+    depends_on=[features],
+)
+
+# The model of the best training job is evaluated as it is. The step also packs the
+# endpoint's model.tar.gz, in a folder of its own for every run of the pipeline: a
+# registered model must not change when the pipeline runs again.
+best_model = tune.get_top_model_s3_uri(top_k=0, s3_bucket=bucket, prefix="model")
+evaluation = Join(
+    on="/",
+    values=[f"s3://{bucket}/evaluation", ExecutionVariables.PIPELINE_EXECUTION_ID],
+)
+report = PropertyFile(name="report", output_name="output", path="evaluation.json")
+evaluate = processing_step(
+    "Evaluate",
+    "pipeline/evaluate.py",
+    {
+        "features": f"s3://{bucket}/features",
+        "model": best_model,
+        "code": "pipeline/inference.py",
+    },
+    evaluation,
+    property_files=[report],
+)
+
+# A new version in the Model Registry, waiting for a person to approve it. The endpoint
+# runs inference.py from the model.tar.gz in the scikit-learn image.
+model = ModelBuilder(
+    s3_model_data_url=Join(on="/", values=[*evaluation.values, "model.tar.gz"]),
+    image_uri=processor.image_uri,
+    env_vars={
+        "SAGEMAKER_PROGRAM": "inference.py",
+        "SAGEMAKER_SUBMIT_DIRECTORY": "/opt/ml/model/code",
+    },
+    role_arn=role,
+    sagemaker_session=session,
+)
+register = ModelStep(
+    name="Register",
+    step_args=model.register(
+        model_package_group_name="e2e-mlops",
+        content_types=["application/json"],
+        response_types=["application/json"],
+        inference_instances=["ml.t2.medium"],
+        approval_status="PendingManualApproval",
     ),
 )
 
-pipeline = Pipeline(name="e2e-mlops", steps=[preprocess], sagemaker_session=session)
-pipeline.upsert(role_arn=role)
-execution = pipeline.start()
-print(f"Started {execution.arn}")
+# Quality gate: only a model that beats the popularity baseline is registered.
+lift = JsonGet(step_name=evaluate.name, property_file=report, json_path="lift")
+check = ConditionStep(
+    name="BeatsBaseline",
+    conditions=[ConditionGreaterThan(left=lift, right=1.0)],
+    if_steps=[register],
+)
+
+pipeline = Pipeline(
+    name="e2e-mlops",
+    steps=[validate, features, tune, evaluate, check],
+    sagemaker_session=session,
+)
+if __name__ == "__main__":
+    pipeline.upsert(role_arn=role)
+    if "--start" in sys.argv:
+        print(f"Started {pipeline.start().arn}")
