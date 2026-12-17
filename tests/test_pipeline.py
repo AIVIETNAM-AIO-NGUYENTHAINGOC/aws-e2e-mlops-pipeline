@@ -20,11 +20,16 @@ def fake_aws(client, operation, params):
 
 
 @pytest.fixture(scope="module")
-def steps():
+def definition():
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(botocore.client.BaseClient, "_make_api_call", fake_aws)
         pipeline = runpy.run_path("pipeline/pipeline.py")["pipeline"]
-        return json.loads(pipeline.definition())["Steps"]
+        return json.loads(pipeline.definition())
+
+
+@pytest.fixture(scope="module")
+def steps(definition):
+    return definition["Steps"]
 
 
 def test_steps_in_order(steps):
@@ -56,8 +61,11 @@ def test_every_step_reads_what_the_step_before_it_wrote(steps):
     assert FEATURES in sources
 
 
-def test_new_raw_data_makes_the_first_step_a_new_job(steps):
-    assert steps[0]["Arguments"]["AppSpecification"]["ContainerArguments"] == ["1a-2b"]
+def test_new_raw_data_makes_the_first_step_a_new_job(definition, steps):
+    (data,) = definition["Parameters"]
+    assert (data["Name"], data["DefaultValue"]) == ("Data", "1a-2b")
+    arguments = steps[0]["Arguments"]["AppSpecification"]["ContainerArguments"]
+    assert arguments == [{"Get": "Parameters.Data"}]
     assert "ContainerArguments" not in steps[1]["Arguments"]["AppSpecification"]
 
 

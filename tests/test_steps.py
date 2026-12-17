@@ -109,7 +109,7 @@ def test_endpoint_recommends_new_books(out, tmp_path):
     assert len(set(answer["books"])) == 10
     assert not owned & set(answer["books"])
 
-    stranger = code["predict_fn"]("nobody", model)
+    stranger = code["predict_fn"]({"user_id": "nobody"}, model)
     assert not stranger["known_user"]
     assert len(stranger["books"]) == 10
     assert json.loads(code["output_fn"](stranger, "application/json")) == stranger
