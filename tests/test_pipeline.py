@@ -14,6 +14,8 @@ def fake_aws(client, operation, params):
         return {"Account": "123456789012"}
     if operation == "GetRole":
         return {"Role": {"Arn": f"arn:aws:iam::123456789012:role/{params['RoleName']}"}}
+    if operation == "ListObjectsV2":
+        return {"Contents": [{"ETag": '"1a"'}, {"ETag": '"2b"'}]}
     return defaultdict(list)  # uploads of the step scripts, bucket checks
 
 
@@ -52,6 +54,11 @@ def test_every_step_reads_what_the_step_before_it_wrote(steps):
         ]["Values"]
     sources = [s["S3Input"]["S3Uri"] for s in steps[4]["Arguments"]["ProcessingInputs"]]
     assert FEATURES in sources
+
+
+def test_new_raw_data_makes_the_first_step_a_new_job(steps):
+    assert steps[0]["Arguments"]["AppSpecification"]["ContainerArguments"] == ["1a-2b"]
+    assert "ContainerArguments" not in steps[1]["Arguments"]["AppSpecification"]
 
 
 def test_tuning_reads_the_training_channels(steps):

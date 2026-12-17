@@ -56,8 +56,11 @@ processor = ScriptProcessor(
 # locations) is skipped and its earlier result is used. The content of an S3 location
 # does not count, so every step writes to a folder of the run and the next step reads
 # the folder of the step before it: when a step runs again, so do the steps after it.
-# Only new files in raw/ go unnoticed.
 cache = CacheConfig(enable_caching=True, expire_after="P30D")
+# The first step reads raw/, where new files keep their names. Their ETags (a hash of
+# the content) are passed to the step, which makes its job a new one when the data changes.
+raw = boto_session.client("s3").list_objects_v2(Bucket=bucket, Prefix="raw/")
+data_version = "-".join(sorted(file["ETag"].strip('"') for file in raw["Contents"]))
 
 
 def run_folder(name):
@@ -72,13 +75,14 @@ def output(step):
     return step.properties.ProcessingOutputConfig.Outputs["output"].S3Output.S3Uri
 
 
-def processing_step(name, code, sources, destination, **options):
+def processing_step(name, code, sources, destination, arguments=None, **options):
     """A step that runs `code`. Each source (name: S3 location or local file) is put in
     /opt/ml/processing/input/<name>; /opt/ml/processing/output is uploaded to destination."""
     return ProcessingStep(
         name=name,
         step_args=processor.run(
             code=code,
+            arguments=arguments,
             inputs=[
                 ProcessingInput(
                     input_name=source,
@@ -111,6 +115,7 @@ validate = processing_step(
     "pipeline/validate.py",
     {"raw": f"s3://{bucket}/raw"},
     run_folder("processed"),
+    arguments=[data_version],  # not read by the script
     cache_config=cache,
 )
 

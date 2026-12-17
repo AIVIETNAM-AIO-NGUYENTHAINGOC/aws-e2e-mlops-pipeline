@@ -21,13 +21,13 @@ A personalized book recommender on AWS: predict the next book a user will buy an
 
 ### Dataset
 
-The official 5-core set keeps users and books with at least 5 interactions. To fit a demo, this project keeps the most recent 2 years and then keeps only users and books with at least 10 interactions in that window (10-core).
+The official 5-core set keeps users and books with at least 5 interactions. To fit a demo, this project keeps the interactions of 2022 and 2023 and then keeps only users and books with at least 10 interactions in those years (10-core).
 
 | | Users | Books | Interactions |
 |---|---:|---:|---:|
 | Official 5-core (1996 to 2023) | 776,370 | 495,063 | 9,488,297 |
-| Last 2 years | 186,213 | 140,126 | 711,615 |
-| Last 2 years, 10-core | 3,442 | 3,064 | 70,207 |
+| 2022 and 2023 | 159,934 | 122,597 | 573,949 |
+| 2022 and 2023, 10-core | 1,943 | 1,719 | 40,215 |
 
 ### Pipeline stages
 
@@ -44,7 +44,7 @@ The official 5-core set keeps users and books with at least 5 interactions. To f
 ## Repository layout
 
 ```
-scripts/prepare_dataset.py   download the dataset, keep 2 years, apply 10-core, write Parquet, upload to S3
+scripts/prepare_dataset.py   download the dataset, keep 2022 and 2023, apply 10-core, write Parquet, upload to S3
 pipeline/pipeline.py         create or update the SageMaker pipeline; with --start, also start a run
 pipeline/inference.py        code of the endpoint: a user id in, the 10 best books out
 pipeline/validate.py         validation step, runs inside a SageMaker Processing job
@@ -151,14 +151,14 @@ python scripts/prepare_dataset.py
 
 The script downloads the official 5-core ratings (144 MB) and the item metadata (4.9 GB) into `data/download/` over parallel connections.
 
-It then keeps the last 2 years, applies 10-core, and writes the result to `data/processed/`:
+It then keeps 2022 and 2023, applies 10-core, and writes the result to `data/processed/`:
 
 | File | Rows | Size | Content |
 |---|---:|---:|---|
-| `interactions.parquet` | 70,207 | 0.8 MB | `user_id`, `parent_asin`, `rating`, `timestamp` |
-| `items.parquet` | 3,064 | 0.3 MB | Title, categories, price, store, ratings, details |
+| `interactions.parquet` | 40,215 | 0.4 MB | `user_id`, `parent_asin`, `rating`, `timestamp` |
+| `items.parquet` | 1,719 | 0.2 MB | Title, categories, price, store, ratings, details |
 
-A file that already exists is not rebuilt, so delete `data/processed/` to start over. The window and the core size are `YEARS` and `K` at the top of the script.
+A file that already exists is not rebuilt, so delete `data/processed/` to start over. The years and the core size are `YEARS` and `K` at the top of the script.
 
 Upload the result to `raw/` in the data bucket:
 
@@ -184,7 +184,7 @@ The script creates the SageMaker pipeline `e2e-mlops` (or updates it) and, with 
 | `Evaluation` | `evaluation.json` | Nothing. The run goes on only if the model reaches HR@10 of 0.15 and NDCG@10 of 0.08 on the test set |
 | `Register` | `model.tar.gz` packed by `Evaluate`: the scoring matrices and `inference.py` | A new version in the Model Registry group `e2e-mlops`, with status `PendingManualApproval` |
 
-The first four steps are cached for 30 days: a step whose script, settings and S3 locations are the same as in an earlier run is skipped, and its earlier result is used. Every step writes to a folder of the run and the next step reads that folder, so when a step runs again, the steps after it do too. Only new files in `raw/` go unnoticed: after uploading new data, set `enable_caching` to `False` in `pipeline/pipeline.py` for one run.
+The first four steps are cached for 30 days: a step whose script, settings and S3 locations are the same as in an earlier run is skipped, and its earlier result is used. Every step writes to a folder of the run and the next step reads that folder, so when a step runs again, the steps after it do too. New data in `raw/` counts as a change too, once `pipeline/pipeline.py` has run again: it passes the hashes of those files to the first step.
 
 GitHub Actions does the same: the workflow `Pipeline` updates the pipeline and starts a run on every push to `main` that changes `pipeline/`, and when it is started by hand (Actions, Pipeline, Run workflow). It signs in to AWS with OIDC as the role `e2e-mlops-github-actions`, so GitHub stores no AWS secrets. It only needs to know which role to assume. Save the role ARN as a repository variable:
 
