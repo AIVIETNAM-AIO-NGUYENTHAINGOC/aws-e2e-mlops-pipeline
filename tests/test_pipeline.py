@@ -78,8 +78,8 @@ def test_tuning_reads_the_training_channels(steps):
     assert channels == {"train": written("train"), "test": written("validation")}
     objective = steps[2]["Arguments"]["HyperParameterTuningJobConfig"]
     assert objective["HyperParameterTuningJobObjective"] == {
-        "Type": "Minimize",
-        "MetricName": "test:binary_classification_cross_entropy",
+        "Type": "Maximize",
+        "MetricName": "test:binary_f_beta",
     }
 
 

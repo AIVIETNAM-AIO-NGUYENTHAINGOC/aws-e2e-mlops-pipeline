@@ -172,20 +172,20 @@ def channel(name, folder):
 
 
 # 9 training jobs, 3 at a time, each with other values from these ranges. The best one
-# has the lowest cross entropy (log loss) on the validation set. The ranges are narrow,
-# around values that gave a good model: with 9 jobs, wide ranges often miss them, and a
-# weight decay above them leaves a model that has learned too little.
+# has the highest F score on the validation set. The cross entropy (log loss) is no
+# guide here: after the users change, the models it prefers rank the books worse.
+# Below 0.001 the latent vectors learn too little in 15 epochs.
 ranges = {
     "epochs": IntegerParameter(5, 15),
     "factors_lr": ContinuousParameter(1e-3, 3e-3, "Logarithmic"),  # learning rates
     "linear_lr": ContinuousParameter(1e-4, 1e-2, "Logarithmic"),
-    "factors_wd": ContinuousParameter(1e-6, 1e-5, "Logarithmic"),  # weight decay
+    "factors_wd": ContinuousParameter(1e-6, 2e-5, "Logarithmic"),  # weight decay
     "linear_wd": ContinuousParameter(1e-6, 1e-3, "Logarithmic"),
 }
 tuner = HyperparameterTuner(
     model_trainer=trainer(),
-    objective_metric_name="test:binary_classification_cross_entropy",
-    objective_type="Minimize",
+    objective_metric_name="test:binary_f_beta",
+    objective_type="Maximize",
     hyperparameter_ranges=ranges,
     max_jobs=9,
     max_parallel_jobs=3,
