@@ -1,6 +1,6 @@
 """Prepare the Amazon Reviews 2023 (Books) dataset for the pipeline.
 
-Downloads the official 5-core ratings and the item metadata, keeps the last 2 years,
+Downloads the official 5-core ratings and the item metadata, keeps 2022 and 2023,
 applies 10-core, and writes two Parquet files to data/processed/. A file that already
 exists is not rebuilt. --upload pushes the files to S3.
 """
@@ -26,7 +26,7 @@ SOURCES = {  # local file name -> path under BASE_URL
 DOWNLOADS = Path("data/download")
 PROCESSED = Path("data/processed")
 SEGMENT = 32 * 1024 * 1024
-YEARS, K = 2, 10  # recent window, minimum interactions per user and book
+YEARS, K = [2022, 2023], 10  # years kept, minimum interactions per user and book
 
 ITEM_COLUMNS = [
     "parent_asin",
@@ -99,13 +99,6 @@ def k_core(df: pd.DataFrame, k: int) -> pd.DataFrame:
             return df
 
 
-def recent_window(df: pd.DataFrame, years: int) -> pd.DataFrame:
-    """Keep interactions from the last `years` years, measured from the newest one."""
-    newest = pd.to_datetime(df["timestamp"].max(), unit="ms")
-    cutoff = int((newest - pd.DateOffset(years=years)).timestamp() * 1000)
-    return df[df["timestamp"] > cutoff]
-
-
 def to_price(value) -> float | None:
     """Metadata prices are numbers, numeric strings, or text such as 'None'."""
     try:
@@ -116,7 +109,8 @@ def to_price(value) -> float | None:
 
 def build_interactions() -> pd.DataFrame:
     df = pd.read_csv(download("Books.5core.csv.gz"))
-    df = k_core(recent_window(df, YEARS), K)
+    year = pd.to_datetime(df["timestamp"], unit="ms").dt.year
+    df = k_core(df[year.isin(YEARS)], K)
     users, items = df["user_id"].nunique(), df["parent_asin"].nunique()
     print(f"{users:,} users, {items:,} items, {len(df):,} interactions")
     return df.sort_values(["user_id", "timestamp"])
