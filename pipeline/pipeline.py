@@ -53,9 +53,23 @@ processor = ScriptProcessor(
 )
 
 # A step whose job would be the same as in an earlier run (same script, settings and S3
-# locations) is skipped and its earlier result is used. New files under the same S3
-# location do not count as a change.
+# locations) is skipped and its earlier result is used. The content of an S3 location
+# does not count, so every step writes to a folder of the run and the next step reads
+# the folder of the step before it: when a step runs again, so do the steps after it.
+# Only new files in raw/ go unnoticed.
 cache = CacheConfig(enable_caching=True, expire_after="P30D")
+
+
+def run_folder(name):
+    return Join(
+        on="/",
+        values=[f"s3://{bucket}/{name}", ExecutionVariables.PIPELINE_EXECUTION_ID],
+    )
+
+
+def output(step):
+    """Where a processing step wrote; for a skipped step, the folder of the earlier run."""
+    return step.properties.ProcessingOutputConfig.Outputs["output"].S3Output.S3Uri
 
 
 def processing_step(name, code, sources, destination, **options):
@@ -96,7 +110,7 @@ validate = processing_step(
     "Validate",
     "pipeline/validate.py",
     {"raw": f"s3://{bucket}/raw"},
-    f"s3://{bucket}/processed",
+    run_folder("processed"),
     cache_config=cache,
 )
 
@@ -105,9 +119,8 @@ meta = PropertyFile(name="meta", output_name="output", path="meta.json")
 features = processing_step(
     "Features",
     "pipeline/features.py",
-    {"processed": f"s3://{bucket}/processed"},
-    f"s3://{bucket}/features",
-    depends_on=[validate],
+    {"processed": output(validate)},
+    run_folder("features"),
     property_files=[meta],
     cache_config=cache,
 )
@@ -140,7 +153,8 @@ def trainer(**hyperparameters):
 def channel(name, folder):
     return InputData(
         channel_name=name,
-        data_source=f"s3://{bucket}/features/{folder}/",  # / keeps out train.npz
+        # The / at the end keeps out train.npz.
+        data_source=Join(on="/", values=[output(features), folder, ""]),
         content_type="application/x-recordio-protobuf",
     )
 
@@ -169,7 +183,6 @@ tune = TuningStep(
     step_args=tuner.tune(
         inputs=[channel("train", "train"), channel("test", "validation")]
     ),
-    depends_on=[features],
     cache_config=cache,
 )
 
@@ -187,16 +200,13 @@ train = TrainingStep(
 # The step evaluates that model and packs the endpoint's model.tar.gz, in a folder of
 # its own for every run of the pipeline: a registered model must not change when the
 # pipeline runs again. That is also why this step is never skipped.
-evaluation = Join(
-    on="/",
-    values=[f"s3://{bucket}/evaluation", ExecutionVariables.PIPELINE_EXECUTION_ID],
-)
+evaluation = run_folder("evaluation")
 report = PropertyFile(name="report", output_name="output", path="evaluation.json")
 evaluate = processing_step(
     "Evaluate",
     "pipeline/evaluate.py",
     {
-        "features": f"s3://{bucket}/features",
+        "features": output(features),
         "model": train.properties.ModelArtifacts.S3ModelArtifacts,
         "inference": "pipeline/inference.py",  # "code" is the name of the step script
     },

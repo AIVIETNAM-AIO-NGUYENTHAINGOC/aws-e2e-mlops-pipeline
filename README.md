@@ -176,15 +176,15 @@ The script creates the SageMaker pipeline `e2e-mlops` (or updates it) and, with 
 
 | Step | Reads | Writes |
 |---|---|---|
-| `Validate` | `raw/` | `processed/`: the two tables, valid rows only |
-| `Features` | `processed/` | `features/`: `train/`, `validation/` and `full/` (both together) in RecordIO-protobuf, the same vectors as `.npz` and the triples as Parquet, the user and book index tables, the held-out test interactions with their vectors (`test.npz`, `candidates.npz`), and `meta.json` with the vector size |
-| `Tune` | `features/train/`, `features/validation/` | `model/<job name>/output/model.tar.gz` for each of the 9 training jobs |
-| `Train` | `features/full/`, the hyperparameters of the best job of `Tune` | `model/<job name>/output/model.tar.gz`: the model |
-| `Evaluate` | `features/`, the model of `Train` | `evaluation/<run id>/`: `evaluation.json` with HR@10 and NDCG@10 of the model and of the popularity baseline, and `model.tar.gz` for the endpoint |
+| `Validate` | `raw/` | `processed/<run id>/`: the two tables, valid rows only |
+| `Features` | `processed/<run id>/` | `features/<run id>/`: `train/`, `validation/` and `full/` (both together) in RecordIO-protobuf, the same vectors as `.npz` and the triples as Parquet, the user and book index tables, the held-out test interactions with their vectors (`test.npz`, `candidates.npz`), and `meta.json` with the vector size |
+| `Tune` | `train/` and `validation/` of the features | `model/<job name>/output/model.tar.gz` for each of the 9 training jobs |
+| `Train` | `full/` of the features, the hyperparameters of the best job of `Tune` | `model/<job name>/output/model.tar.gz`: the model |
+| `Evaluate` | The features, the model of `Train` | `evaluation/<run id>/`: `evaluation.json` with HR@10 and NDCG@10 of the model and of the popularity baseline, and `model.tar.gz` for the endpoint |
 | `Evaluation` | `evaluation.json` | Nothing. The run goes on only if the model reaches HR@10 of 0.15 and NDCG@10 of 0.08 on the test set |
 | `Register` | `model.tar.gz` packed by `Evaluate`: the scoring matrices and `inference.py` | A new version in the Model Registry group `e2e-mlops`, with status `PendingManualApproval` |
 
-The first four steps are cached for 30 days: a step whose script, settings and S3 locations are the same as in an earlier run is skipped, and its earlier result is used. New files under the same S3 location do not count as a change, so after uploading new data to `raw/`, set `enable_caching` to `False` in `pipeline/pipeline.py` for one run.
+The first four steps are cached for 30 days: a step whose script, settings and S3 locations are the same as in an earlier run is skipped, and its earlier result is used. Every step writes to a folder of the run and the next step reads that folder, so when a step runs again, the steps after it do too. Only new files in `raw/` go unnoticed: after uploading new data, set `enable_caching` to `False` in `pipeline/pipeline.py` for one run.
 
 GitHub Actions does the same: the workflow `Pipeline` updates the pipeline and starts a run on every push to `main` that changes `pipeline/`, and when it is started by hand (Actions, Pipeline, Run workflow). It signs in to AWS with OIDC as the role `e2e-mlops-github-actions`, so GitHub stores no AWS secrets. It only needs to know which role to assume. Save the role ARN as a repository variable:
 

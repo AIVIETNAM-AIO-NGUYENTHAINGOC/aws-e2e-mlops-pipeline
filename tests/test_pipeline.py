@@ -30,17 +30,37 @@ def test_steps_in_order(steps):
     assert names == ["Validate", "Features", "Tune", "Train", "Evaluate", "Evaluation"]
 
 
+FEATURES = {
+    "Get": "Steps.Features.ProcessingOutputConfig.Outputs['output'].S3Output.S3Uri"
+}
+
+
+def written(folder):
+    """A folder of what the features step of this run, or of an earlier one, wrote."""
+    return {"Std:Join": {"On": "/", "Values": [FEATURES, folder, ""]}}
+
+
+def test_every_step_reads_what_the_step_before_it_wrote(steps):
+    """Not a fixed S3 location: the cache would then skip a step whose data changed."""
+    processed = steps[1]["Arguments"]["ProcessingInputs"][0]["S3Input"]["S3Uri"]
+    validated = "Steps.Validate.ProcessingOutputConfig.Outputs['output'].S3Output.S3Uri"
+    assert processed == {"Get": validated}
+    for step in steps[:2]:
+        (out,) = step["Arguments"]["ProcessingOutputConfig"]["Outputs"]
+        assert {"Get": "Execution.PipelineExecutionId"} in out["S3Output"]["S3Uri"][
+            "Std:Join"
+        ]["Values"]
+    sources = [s["S3Input"]["S3Uri"] for s in steps[4]["Arguments"]["ProcessingInputs"]]
+    assert FEATURES in sources
+
+
 def test_tuning_reads_the_training_channels(steps):
     job = steps[2]["Arguments"]["TrainingJobDefinition"]
     channels = {
         channel["ChannelName"]: channel["DataSource"]["S3DataSource"]["S3Uri"]
         for channel in job["InputDataConfig"]
     }
-    bucket = "s3://e2e-mlops-123456789012-ap-southeast-1"
-    assert channels == {
-        "train": f"{bucket}/features/train/",
-        "test": f"{bucket}/features/validation/",
-    }
+    assert channels == {"train": written("train"), "test": written("validation")}
     objective = steps[2]["Arguments"]["HyperParameterTuningJobConfig"]
     assert objective["HyperParameterTuningJobObjective"] == {
         "Type": "Minimize",
@@ -51,7 +71,7 @@ def test_tuning_reads_the_training_channels(steps):
 def test_final_model_trains_on_all_data_with_the_best_values(steps):
     job = steps[3]["Arguments"]
     (channel,) = job["InputDataConfig"]
-    assert channel["DataSource"]["S3DataSource"]["S3Uri"].endswith("/features/full/")
+    assert channel["DataSource"]["S3DataSource"]["S3Uri"] == written("full")
     best = "Steps.Tune.BestTrainingJob.TunedHyperParameters"
     assert job["HyperParameters"]["epochs"] == {"Get": f"{best}['epochs']"}
     assert job["HyperParameters"]["factors_lr"] == {"Get": f"{best}['factors_lr']"}
