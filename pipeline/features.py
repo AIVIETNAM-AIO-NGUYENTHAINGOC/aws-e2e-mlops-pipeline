@@ -2,7 +2,7 @@
 
 Each row is a (user, previous book, next book) triple, as in TransFM (Pasricha and
 McAuley, RecSys 2018, https://cseweb.ucsd.edu/~jmcauley/pdfs/recsys18a.pdf). The label
-is 1 for a real next book and 0 for a random one: 4 random books per real one, popular
+is 1 for a real next book and 0 for a random one: 8 random books per real one, popular
 books more often. The input vector has these blocks:
 
     user | previous book | next book | time of both | history | content of previous | content of next
@@ -21,7 +21,7 @@ from scipy.sparse import csr_matrix, hstack, save_npz
 
 IN = "/opt/ml/processing/input/processed"
 OUT = "/opt/ml/processing/output"
-NEGATIVES = 4  # random books per real interaction
+NEGATIVES = 8  # random books per real interaction
 rng = np.random.default_rng(42)
 
 df = pd.read_parquet(f"{IN}/interactions.parquet")

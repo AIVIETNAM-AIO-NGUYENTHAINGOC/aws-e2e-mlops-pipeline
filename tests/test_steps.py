@@ -26,7 +26,7 @@ def test_features_split_per_user(out):
     for name, triples in [("train", 30 * 5), ("validation", 30), ("full", 30 * 6)]:
         labels = pd.read_parquet(out / f"features/{name}.parquet")["label"]
         assert (labels == 1).sum() == triples
-        assert (labels == 0).sum() == triples * 4  # 4 random books for each
+        assert (labels == 0).sum() == triples * 8  # 8 random books for each
     for name in ["train", "validation", "full", "test", "candidates"]:
         assert load_npz(out / f"features/{name}.npz").shape[1] == meta["feature_dim"]
 
