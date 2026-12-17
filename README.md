@@ -40,7 +40,7 @@ The official 5-core set keeps users and books with at least 5 interactions. To f
 | 5 | Evaluation | SageMaker Processing | Rank all books for every test user, compute HR@10 and NDCG@10, compare with the popularity baseline, write `evaluation/<run id>/evaluation.json` |
 | 6 | Registry | Model Registry | If the model reaches the minimum HR@10 and NDCG@10, register it as a new version of the model group `e2e-mlops`, pending manual approval |
 | 7 | Deployment | EventBridge, Lambda, SageMaker real-time endpoint | When a person approves a model version in the Model Registry, a Lambda function puts it on the endpoint `e2e-mlops` (one `ml.t2.medium`): a user id in, the 10 best books out |
-| 8 | Monitoring | CloudWatch Logs, metric and alarm, EventBridge, Lambda | The endpoint logs every purchase it is told about, and whether the book was among the 10 it recommended. When fewer than 15% of the purchases of 5 minutes are, a Lambda function adds the logged purchases to the raw data and starts the pipeline again |
+| 8 | Monitoring | CloudWatch Logs, metric and alarm, EventBridge, Lambda | The endpoint logs every purchase it is told about, and whether the book was among the 10 it recommended. When there are at least 3,000 purchases in 5 minutes and fewer than 15% of them are, a Lambda function adds the logged purchases to the raw data and starts the pipeline again |
 
 ## Repository layout
 
@@ -238,7 +238,7 @@ The endpoint answers as before and writes one line to its log, with `"hit": 1` i
 |---|---|
 | Log group `/aws/sagemaker/Endpoints/e2e-mlops` | Holds the lines for 30 days |
 | Metric `TopTenHit` in the namespace `e2e-mlops` | One value per purchase, 1 or 0: its average is the hit rate, its sample count the number of purchases |
-| Alarm `e2e-mlops-hit-rate` | Goes off when the hit rate of 5 minutes is below 15%, the minimum HR@10 a model needs to be registered |
+| Alarm `e2e-mlops-hit-rate` | Goes off when 5 minutes have at least 3,000 purchases, enough new data to train on, and a hit rate below 15%, the minimum HR@10 a model needs to be registered |
 | Lambda function `e2e-mlops-retrain` | Started by the alarm: adds every purchase in the log to `raw/interactions.parquet` and starts the pipeline, unless a run is in progress |
 
 So the new model learns from the old data and the purchases. The bucket keeps the earlier versions of the file. It is registered like any other, and serves once a person approves it.

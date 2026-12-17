@@ -172,15 +172,15 @@ def channel(name, folder):
 
 
 # 9 training jobs, 3 at a time, each with other values from these ranges. The best one
-# has the lowest cross entropy (log loss) on the validation set.
-rate = {"min_value": 1e-4, "max_value": 0.1, "scaling_type": "Logarithmic"}
-decay = {"min_value": 1e-6, "max_value": 0.1, "scaling_type": "Logarithmic"}
+# has the lowest cross entropy (log loss) on the validation set. The ranges are narrow,
+# around values that gave a good model: with 9 jobs, wide ranges often miss them, and a
+# weight decay above them leaves a model that has learned too little.
 ranges = {
     "epochs": IntegerParameter(5, 15),
-    "factors_lr": ContinuousParameter(**rate),  # learning rates
-    "linear_lr": ContinuousParameter(**rate),
-    "factors_wd": ContinuousParameter(**decay),  # weight decay (regularization)
-    "linear_wd": ContinuousParameter(**decay),
+    "factors_lr": ContinuousParameter(1e-3, 3e-3, "Logarithmic"),  # learning rates
+    "linear_lr": ContinuousParameter(1e-4, 1e-2, "Logarithmic"),
+    "factors_wd": ContinuousParameter(1e-6, 1e-5, "Logarithmic"),  # weight decay
+    "linear_wd": ContinuousParameter(1e-6, 1e-3, "Logarithmic"),
 }
 tuner = HyperparameterTuner(
     model_trainer=trainer(),

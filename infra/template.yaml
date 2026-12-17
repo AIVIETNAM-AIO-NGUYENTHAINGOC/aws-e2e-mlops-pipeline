@@ -336,14 +336,27 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: e2e-mlops-hit-rate
-      AlarmDescription: Fewer than 15% of the purchases of 5 minutes were among the 10 recommended books
-      Namespace: e2e-mlops
-      MetricName: TopTenHit
-      Statistic: Average
-      Period: 300
+      AlarmDescription: Of at least 3000 purchases in 5 minutes, fewer than 15% were among the 10 recommended books
+      Metrics:
+        - Id: rate
+          MetricStat:
+            Metric: {Namespace: e2e-mlops, MetricName: TopTenHit}
+            Period: 300
+            Stat: Average
+          ReturnData: false
+        - Id: purchases # every purchase is one sample of the metric
+          MetricStat:
+            Metric: {Namespace: e2e-mlops, MetricName: TopTenHit}
+            Period: 300
+            Stat: SampleCount
+          ReturnData: false
+        - Id: low
+          # 0.15 is the minimum HR@10 of the pipeline, see pipeline/pipeline.py. 3000
+          # purchases are enough new data to train on: about 7% of the interactions.
+          Expression: IF(purchases >= 3000 AND rate < 0.15, 1, 0)
       EvaluationPeriods: 1
-      ComparisonOperator: LessThanThreshold
-      Threshold: 0.15 # the minimum HR@10 of the pipeline, see pipeline/pipeline.py
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Threshold: 1
       TreatMissingData: notBreaching # no purchases, no alarm
 
   RetrainRule:
@@ -391,6 +404,7 @@ Resources:
           import io
           import json
           import os
+          import re
 
           import boto3
           import pandas as pd
@@ -410,9 +424,11 @@ Resources:
                   return "A run is in progress"
 
               pages = logs.get_paginator("filter_log_events").paginate(
-                  logGroupName=os.environ["LOG_GROUP"], filterPattern="{ $.purchase = 1 }"
+                  logGroupName=os.environ["LOG_GROUP"], filterPattern='"purchase"'
               )
-              lines = [json.loads(line["message"]) for page in pages for line in page["events"]]
+              # Lines written at the same moment can arrive joined as one: take them apart.
+              events = [event["message"] for page in pages for event in page["events"]]
+              lines = [json.loads(line) for event in events for line in re.findall("{.*?}", event)]
               interactions = pd.read_parquet(io.BytesIO(s3.get_object(Bucket=BUCKET, Key=KEY)["Body"].read()))
               purchases = pd.DataFrame(lines)[interactions.columns]
               # A purchase stays in the log for 30 days: add it once.
