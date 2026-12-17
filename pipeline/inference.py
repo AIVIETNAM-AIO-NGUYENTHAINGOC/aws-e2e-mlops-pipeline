@@ -52,7 +52,8 @@ def predict_fn(request, model):
             "timestamp": request["timestamp"],
             "hit": int(request["purchased"] in books),
         }
-        print(json.dumps(purchase), flush=True)
+        # One write per line: the lines of requests served at the same time stay apart.
+        print(json.dumps(purchase) + "\n", end="", flush=True)
     return {"user_id": user_id, "known_user": user is not None, "books": books}
 
 
