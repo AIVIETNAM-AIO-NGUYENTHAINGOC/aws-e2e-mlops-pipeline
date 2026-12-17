@@ -1,24 +1,62 @@
 name: Pipeline
 
-# A push to main that changes the pipeline updates it on SageMaker and starts a run
-# (10 training jobs). "Run workflow" on GitHub does the same without a push.
+# After CI passes on a push to main: if pipeline/ changed since the last successful run
+# of this workflow, update the pipeline on SageMaker, start a run (10 training jobs) and
+# wait for its result. "Run workflow" on GitHub does the same without a push.
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
-    paths: [pipeline/**]
   workflow_dispatch:
 
 permissions:
   id-token: write # sign in to AWS through OIDC, no stored keys
   contents: read
+  actions: read # find the last run of this workflow
 
-concurrency: pipeline # one update at a time. Runs on SageMaker share S3 folders: wait for one to end before the next push
+concurrency: pipeline # one run on SageMaker at a time
+
+env:
+  SHA: ${{ github.event.workflow_run.head_sha || github.sha }} # the commit CI tested
 
 jobs:
-  pipeline:
+  changes:
+    # Only after a successful CI run on a push to main, never for pull requests.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
+    outputs:
+      pipeline: ${{ steps.diff.outputs.pipeline }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
+          fetch-depth: 0 # full history to diff against the last run
+      - id: diff
+        name: Did the pipeline change since the last run?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LAST=$(gh run list --workflow pipeline.yml --status success --limit 1 \
+            --json headSha --jq '.[0].headSha // empty')
+          # Run when started by hand, when there is no run yet or the diff can't be computed.
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || [ -z "$LAST" ] ||
+              ! git diff --quiet "$LAST" "$SHA" -- pipeline; then
+            echo "pipeline=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  pipeline:
+    needs: changes
+    if: needs.changes.outputs.pipeline == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -29,6 +67,7 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ap-southeast-1
+          role-duration-seconds: 7200 # a run takes about 30 minutes
           mask-aws-account-id: true # the logs of a public repository are public
-      - name: Update the pipeline and start a run
-        run: python pipeline/pipeline.py --start
+      - name: Update the pipeline, start a run and wait for its result
+        run: python pipeline/pipeline.py --start # exit 1 unless the run succeeds

@@ -7,7 +7,7 @@ A personalized book recommender on AWS: predict the next book a user will buy an
 - **Sources:** one script downloads the dataset, filters it and uploads Parquet to S3.
 - **SageMaker Pipelines** runs validation, feature engineering, training, evaluation and model registration as one workflow. A model below the minimum HR@10 and NDCG@10 is not registered.
 - **Deployment** starts when a person approves a model version: EventBridge calls a Lambda function, which puts the version on a real-time endpoint.
-- **CI/CD** uses GitHub Actions. It signs in to AWS with OIDC, updates the pipeline and starts a run.
+- **CI/CD** uses GitHub Actions. After CI passes, it signs in to AWS with OIDC, updates the pipeline, starts a run and waits for its result.
 
 ## The project
 
@@ -36,26 +36,28 @@ The official 5-core set keeps users and books with at least 5 interactions. To f
 | 1 | Sources | Python script, S3 | Download, filter, upload Parquet to `raw/` |
 | 2 | Validate | SageMaker Processing | Keep rows with a valid user, book, rating and timestamp, drop duplicates, write clean Parquet to `processed/` |
 | 3 | Features | SageMaker Processing | Build (user, previous book, next book) triples, one-hot encode each part and add the time of both interactions, the user's earlier books and the categories, author and price range of both books, split each user's history into train, validation (second-to-last) and test (last), sample 8 random books per triple as negatives (popular books more often), write sparse RecordIO-protobuf to `features/` |
-| 4 | Tuning | SageMaker Automatic Model Tuning | Train the built-in Factorization Machines 9 times, 3 at a time, as a binary classifier, each on one `ml.m5.large` with other hyperparameters, and take the hyperparameters with the lowest log loss on the validation set. Then train once more with them on train and validation together: that is the model, in `model/` |
+| 4 | Tuning | SageMaker Automatic Model Tuning | Train the built-in Factorization Machines 9 times, 3 at a time, as a binary classifier, each on one `ml.c5.xlarge` with other hyperparameters, and take the hyperparameters with the lowest log loss on the validation set. Then train once more with them on train and validation together: that is the model, in `model/` |
 | 5 | Evaluation | SageMaker Processing | Rank all books for every test user, compute HR@10 and NDCG@10, compare with the popularity baseline, write `evaluation/<run id>/evaluation.json` |
 | 6 | Registry | Model Registry | If the model reaches the minimum HR@10 and NDCG@10, register it as a new version of the model group `e2e-mlops`, pending manual approval |
 | 7 | Deployment | EventBridge, Lambda, SageMaker real-time endpoint | When a person approves a model version in the Model Registry, a Lambda function puts it on the endpoint `e2e-mlops` (one `ml.t2.medium`): a user id in, the 10 best books out |
+| 8 | Monitoring | CloudWatch Logs, metric and alarm, EventBridge, Lambda | The endpoint logs every purchase it is told about, and whether the book was among the 10 it recommended. When fewer than 15% of the purchases of 5 minutes are, a Lambda function adds the logged purchases to the raw data and starts the pipeline again |
 
 ## Repository layout
 
 ```
 scripts/prepare_dataset.py   download the dataset, keep 2022 and 2023, apply 10-core, write Parquet, upload to S3
-pipeline/pipeline.py         create or update the SageMaker pipeline; with --start, also start a run
-pipeline/inference.py        code of the endpoint: a user id in, the 10 best books out
+scripts/simulate_purchases.py   report purchases the model does not expect to the endpoint (drift)
+pipeline/pipeline.py         create or update the SageMaker pipeline; with --start, also start a run and wait for its result
+pipeline/inference.py        code of the endpoint: a user id in, the 10 best books out; logs reported purchases
 pipeline/validate.py         validation step, runs inside a SageMaker Processing job
 pipeline/features.py         features step, runs inside a SageMaker Processing job
 pipeline/train.py            stand-in for the training step: a myFM Factorization Machine, for the tests
 pipeline/evaluate.py         evaluation step, runs inside a SageMaker Processing job; also packs the endpoint's model
-infra/template.yaml          CloudFormation: data bucket, roles, Studio domain, Model Registry group, deploy rule and function
+infra/template.yaml          CloudFormation: data bucket, roles, Studio domain, Model Registry group, deploy and retrain functions, hit rate alarm
 requirements.txt             pinned dependencies
-tests/                       run the step scripts on a small made-up dataset, build the pipeline definition, run the deploy function
+tests/                       run the step scripts on a small made-up dataset, build the pipeline definition
 .github/workflows/ci.yml     CI: ruff and pytest on every push to main and every pull request
-.github/workflows/pipeline.yml   on a push to main that changes pipeline/: update the pipeline and start a run
+.github/workflows/pipeline.yml   after CI passes on main, if pipeline/ changed: update the pipeline, start a run, wait for its result
 ```
 
 One CloudFormation stack, `e2e-mlops`, creates:
@@ -66,7 +68,7 @@ One CloudFormation stack, `e2e-mlops`, creates:
 | Role `e2e-mlops-sagemaker-execution` | The role SageMaker jobs run as |
 | SageMaker domain `e2e-mlops`, user `default` | SageMaker Studio, for viewing pipelines and models in the browser |
 | Model Registry group `e2e-mlops` | Holds every model version the pipeline registers |
-| Role `e2e-mlops-github-actions` | The role GitHub Actions assumes through OIDC, trusted only for `main` of this repository. It can only upload the step scripts, update the pipeline and start a run |
+| Role `e2e-mlops-github-actions` | The role GitHub Actions assumes through OIDC, trusted only for `main` of this repository. It can only upload the step scripts, update the pipeline, start a run and read its result |
 | EventBridge rule and Lambda function `e2e-mlops-deploy`, role `e2e-mlops-deploy` | Deploy a model version to the endpoint `e2e-mlops` when it is approved in the Model Registry |
 
 ## Setup
@@ -97,7 +99,6 @@ pytest
 |---|---|
 | `tests/test_steps.py` | The step scripts run from start to finish on a small made-up dataset: invalid rows are removed, each user is split into train, validation and test, the RecordIO files hold the same vectors as the `.npz` files, and the evaluation report is complete. Training uses `pipeline/train.py`, because the built-in algorithm runs only on SageMaker. The packed model answers like the endpoint: 10 new books for a known user, popular books for an unknown one |
 | `tests/test_pipeline.py` | The pipeline definition builds without AWS, with the steps in order, the training channels in the right folders, the final training on all data with the best hyperparameters, and registration only when the model reaches the minimums |
-| `tests/test_deploy.py` | The deploy function, read from `infra/template.yaml` and run against a fake AWS: a first approval creates the endpoint, a new version updates it, an earlier version reuses its model |
 
 These tests show that the code runs. They say nothing about the quality of the model: that is the job of the pipeline.
 
@@ -155,7 +156,7 @@ It then keeps 2022 and 2023, applies 10-core, and writes the result to `data/pro
 
 | File | Rows | Size | Content |
 |---|---:|---:|---|
-| `interactions.parquet` | 40,215 | 0.4 MB | `user_id`, `parent_asin`, `rating`, `timestamp` |
+| `interactions.parquet` | 40,215 | 0.5 MB | `user_id`, `parent_asin`, `rating`, `timestamp` |
 | `items.parquet` | 1,719 | 0.2 MB | Title, categories, price, store, ratings, details |
 
 A file that already exists is not rebuilt, so delete `data/processed/` to start over. The years and the core size are `YEARS` and `K` at the top of the script.
@@ -172,7 +173,7 @@ python scripts/prepare_dataset.py --upload
 python pipeline/pipeline.py --start
 ```
 
-The script creates the SageMaker pipeline `e2e-mlops` (or updates it) and, with `--start`, starts a run. It has seven steps (`Register` runs inside `Evaluation`). The processing steps run on one `ml.t3.medium` instance, the training jobs of the tuning step on one `ml.m5.large` each, 3 at a time:
+The script creates the SageMaker pipeline `e2e-mlops` (or updates it) and, with `--start`, starts a run, waits for it (about 30 minutes) and prints the status of each step and the scores. It fails when the run fails or the model is below the minimums. Stop the script and the run goes on. It has seven steps (`Register` runs inside `Evaluation`). The processing steps run on one `ml.t3.medium` instance, the training jobs of the tuning step on one `ml.c5.xlarge` each, 3 at a time:
 
 | Step | Reads | Writes |
 |---|---|---|
@@ -186,7 +187,7 @@ The script creates the SageMaker pipeline `e2e-mlops` (or updates it) and, with 
 
 The first four steps are cached for 30 days: a step whose script, settings and S3 locations are the same as in an earlier run is skipped, and its earlier result is used. Every step writes to a folder of the run and the next step reads that folder, so when a step runs again, the steps after it do too. New data in `raw/` counts as a change too, once `pipeline/pipeline.py` has run again: it passes the hashes of those files to the first step.
 
-GitHub Actions does the same: the workflow `Pipeline` updates the pipeline and starts a run on every push to `main` that changes `pipeline/`, and when it is started by hand (Actions, Pipeline, Run workflow). It signs in to AWS with OIDC as the role `e2e-mlops-github-actions`, so GitHub stores no AWS secrets. It only needs to know which role to assume. Save the role ARN as a repository variable:
+GitHub Actions does the same. The workflow `Pipeline` starts when the workflow `CI` has passed on a push to `main`: if `pipeline/` changed since its last successful run, it updates the pipeline, starts a run and waits. Its job is green only when the run on SageMaker succeeds and the model reaches the minimum HR@10 and NDCG@10, so a green job means a model version waits for approval; otherwise the job fails and GitHub sends its usual email. It also runs when started by hand (Actions, Pipeline, Run workflow). It signs in to AWS with OIDC as the role `e2e-mlops-github-actions`, so GitHub stores no AWS secrets. It only needs to know which role to assume. Save the role ARN as a repository variable:
 
 ```bash
 gh variable set AWS_ROLE_ARN --repo <owner>/<repo> --body "$(aws cloudformation describe-stacks \
@@ -200,7 +201,7 @@ aws sagemaker list-pipeline-executions --pipeline-name e2e-mlops \
   --query 'PipelineExecutionSummaries[0].[PipelineExecutionStatus,StartTime]' --output text
 ```
 
-If `Tune` fails with a service limit error, request a higher quota for `ml.m5.large for training job usage` in Service Quotas, or lower `max_parallel_jobs` in `pipeline/pipeline.py`.
+If `Tune` fails with a service limit error, request a higher quota for `ml.c5.xlarge for training job usage` in Service Quotas, or lower `max_parallel_jobs` in `pipeline/pipeline.py`.
 
 A run reads and writes the same S3 folders as the one before it, so wait for a run to end before you start the next.
 
@@ -222,6 +223,38 @@ aws sagemaker-runtime invoke-endpoint --endpoint-name e2e-mlops --content-type a
 ```
 
 The endpoint is one `ml.t2.medium` that runs, and costs, until it is deleted. To go back to an earlier version, set it to `Rejected` and then to `Approved` again. Wait until the endpoint is `InService` before you approve another version: an approval that arrives while the endpoint is changing is lost.
+
+### 7. Monitor the model and train it again
+
+A recommendation is good when the user takes one of the 10 books. So the application tells the endpoint about every purchase, in a request like the one above with three more fields:
+
+```json
+{"user_id": "...", "purchased": "<parent_asin>", "rating": 5.0, "timestamp": 1694000000000}
+```
+
+The endpoint answers as before and writes one line to its log, with `"hit": 1` if the book was among the 10 it recommends to that user, else 0. From there on it is CloudWatch:
+
+| Resource | What it does |
+|---|---|
+| Log group `/aws/sagemaker/Endpoints/e2e-mlops` | Holds the lines for 30 days |
+| Metric `TopTenHit` in the namespace `e2e-mlops` | One value per purchase, 1 or 0: its average is the hit rate, its sample count the number of purchases |
+| Alarm `e2e-mlops-hit-rate` | Goes off when the hit rate of 5 minutes is below 15%, the minimum HR@10 a model needs to be registered |
+| Lambda function `e2e-mlops-retrain` | Started by the alarm: adds every purchase in the log to `raw/interactions.parquet` and starts the pipeline, unless a run is in progress |
+
+So the new model learns from the old data and the purchases. The bucket keeps the earlier versions of the file. It is registered like any other, and serves once a person approves it.
+
+There is no application here, so a script plays the users. It asks the endpoint what it recommends to each user and reports two purchases per user, of which only 10% are among the recommended books, below the 15% of the alarm. The others are books that some user of the dataset took right after this user's latest book, so the model can learn them.
+
+```bash
+python scripts/simulate_purchases.py
+```
+
+A few minutes later the alarm goes off and a run of the pipeline starts:
+
+```bash
+aws cloudwatch describe-alarms --alarm-names e2e-mlops-hit-rate --query 'MetricAlarms[0].StateValue'
+aws sagemaker list-pipeline-executions --pipeline-name e2e-mlops --max-results 1
+```
 
 ## Clean up: delete everything
 
@@ -256,7 +289,7 @@ The logs of the jobs, the endpoint and the deploy function stay in CloudWatch Lo
 
 The stack deletes the GitHub OIDC provider if it created it. If other projects in the account use that provider, they lose access too.
 
-On GitHub, delete the variable: `gh variable delete AWS_ROLE_ARN --repo <owner>/<repo>`. Without the stack, the `Pipeline` workflow fails on the next push to `main` that changes `pipeline/`.
+On GitHub, delete the variable: `gh variable delete AWS_ROLE_ARN --repo <owner>/<repo>`. Without the stack, the `Pipeline` workflow fails the next time `pipeline/` changes on `main`.
 
 On your machine, `data/download/` holds 5 GB that is only needed to rebuild the dataset with other settings: `rm -rf data/download`.
 

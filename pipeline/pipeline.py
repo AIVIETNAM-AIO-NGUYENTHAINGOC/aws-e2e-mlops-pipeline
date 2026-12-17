@@ -1,10 +1,13 @@
-"""Create or update the SageMaker pipeline. With --start, also start one run.
+"""Create or update the SageMaker pipeline. With --start, also start one run, wait for
+it and print its result.
 
 export AWS_PROFILE=aws-e2e-mlops
 python pipeline/pipeline.py --start
 """
 
+import json
 import sys
+import time
 
 import boto3
 from sagemaker.core import image_uris
@@ -19,6 +22,7 @@ from sagemaker.core.shapes import (
 from sagemaker.core.workflow.conditions import ConditionGreaterThanOrEqualTo
 from sagemaker.core.workflow.execution_variables import ExecutionVariables
 from sagemaker.core.workflow.functions import Join, JsonGet
+from sagemaker.core.workflow.parameters import ParameterString
 from sagemaker.core.workflow.pipeline_context import PipelineSession
 from sagemaker.core.workflow.properties import PropertyFile
 from sagemaker.mlops.workflow.condition_step import ConditionStep
@@ -58,9 +62,12 @@ processor = ScriptProcessor(
 # the folder of the step before it: when a step runs again, so do the steps after it.
 cache = CacheConfig(enable_caching=True, expire_after="P30D")
 # The first step reads raw/, where new files keep their names. Their ETags (a hash of
-# the content) are passed to the step, which makes its job a new one when the data changes.
+# the content) are passed to the step, which makes its job a new one when the data
+# changes. The retrain function of infra/template.yaml starts a run with the ETags of
+# that moment.
 raw = boto_session.client("s3").list_objects_v2(Bucket=bucket, Prefix="raw/")
-data_version = "-".join(sorted(file["ETag"].strip('"') for file in raw["Contents"]))
+etags = "-".join(sorted(file["ETag"].strip('"') for file in raw["Contents"]))
+data = ParameterString(name="Data", default_value=etags)
 
 
 def run_folder(name):
@@ -115,7 +122,7 @@ validate = processing_step(
     "pipeline/validate.py",
     {"raw": f"s3://{bucket}/raw"},
     run_folder("processed"),
-    arguments=[data_version],  # not read by the script
+    arguments=[data],  # not read by the script
     cache_config=cache,
 )
 
@@ -140,7 +147,7 @@ def trainer(**hyperparameters):
     return ModelTrainer(
         training_image=image_uris.retrieve("factorization-machines", region),
         role=role,
-        compute=Compute(instance_type="ml.m5.large", instance_count=1),
+        compute=Compute(instance_type="ml.c5.xlarge", instance_count=1),
         hyperparameters={
             "feature_dim": Join(
                 on="", values=[feature_dim]
@@ -169,7 +176,7 @@ def channel(name, folder):
 rate = {"min_value": 1e-4, "max_value": 0.1, "scaling_type": "Logarithmic"}
 decay = {"min_value": 1e-6, "max_value": 0.1, "scaling_type": "Logarithmic"}
 ranges = {
-    "epochs": IntegerParameter(5, 20),
+    "epochs": IntegerParameter(5, 15),
     "factors_lr": ContinuousParameter(**rate),  # learning rates
     "linear_lr": ContinuousParameter(**rate),
     "factors_wd": ContinuousParameter(**decay),  # weight decay (regularization)
@@ -244,7 +251,7 @@ register = ModelStep(
 
 
 # Quality gate: a model is registered only if it reaches both minimums on the test set.
-# The popularity baseline reaches HR@10 0.012 and NDCG@10 0.006.
+# The popularity baseline reaches HR@10 0.016 and NDCG@10 0.009.
 minimums = {"hr": 0.15, "ndcg": 0.08}
 check = ConditionStep(
     name="Evaluation",
@@ -264,10 +271,40 @@ check = ConditionStep(
 
 pipeline = Pipeline(
     name="e2e-mlops",
+    parameters=[data],
     steps=[validate, features, tune, train, evaluate, check],
     sagemaker_session=session,
 )
+
+
+def follow(run):
+    """Wait for the run to end and print its steps and scores. Exit 1 unless it succeeded
+    and the model reached the minimums."""
+    sagemaker = boto_session.client("sagemaker")
+    while True:
+        status = sagemaker.describe_pipeline_execution(PipelineExecutionArn=run)
+        status = status["PipelineExecutionStatus"]
+        if status not in ["Executing", "Stopping"]:
+            break
+        time.sleep(60)
+    steps = sagemaker.list_pipeline_execution_steps(PipelineExecutionArn=run)
+    steps = steps["PipelineExecutionSteps"][::-1]  # listed newest first
+    for step in steps:
+        print(step["StepName"], step["StepStatus"], step.get("FailureReason", ""))
+    if status != "Succeeded":
+        sys.exit(f"The run ended as {status}")
+    key = f"evaluation/{run.split('/')[-1]}/evaluation.json"
+    scores = boto_session.client("s3").get_object(Bucket=bucket, Key=key)["Body"]
+    scores = json.load(scores)["model"]
+    print(f"HR@10 {scores['hr']:.4f}, NDCG@10 {scores['ndcg']:.4f}")
+    if any(scores[name] < minimum for name, minimum in minimums.items()):
+        sys.exit(f"The model is below the minimums {minimums}: not registered")
+    print("A new model version is registered: approve it in the Model Registry")
+
+
 if __name__ == "__main__":
     pipeline.upsert(role_arn=role)
     if "--start" in sys.argv:
-        print(f"Started {pipeline.start().arn}")
+        run = pipeline.start().arn
+        print(f"Started {run}")
+        follow(run)

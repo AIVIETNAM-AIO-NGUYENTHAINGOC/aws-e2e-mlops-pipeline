@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: Data bucket, roles, Model Registry group and deployment function of the MLOps pipeline.
+Description: Data bucket, roles, Model Registry group, deployment and monitoring of the MLOps pipeline.
 
 Parameters:
   GitHubSubjectPrefix:
@@ -134,6 +134,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: e2e-mlops-github-actions
+      MaxSessionDuration: 7200 # the workflow waits for the run, about 30 minutes
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -150,7 +151,7 @@ Resources:
                 # Runs on main only: pull requests, other branches and forks get no AWS access.
                 token.actions.githubusercontent.com:sub: !Sub "${GitHubSubjectPrefix}:ref:refs/heads/main"
       Policies:
-        # pipeline.yml: upload the step scripts, update the pipeline, start a run.
+        # pipeline.yml: upload the step scripts, update the pipeline, start a run and read its result.
         - PolicyName: pipeline
           PolicyDocument:
             Version: "2012-10-17"
@@ -160,12 +161,17 @@ Resources:
                   - sagemaker:CreatePipeline
                   - sagemaker:UpdatePipeline
                   - sagemaker:StartPipelineExecution
+                  - sagemaker:DescribePipelineExecution
+                  - sagemaker:ListPipelineExecutionSteps
                 Resource:
                   - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/e2e-mlops"
                   - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/e2e-mlops/*"
               - Effect: Allow
                 Action: s3:ListBucket # the SageMaker SDK checks that the bucket exists
                 Resource: !GetAtt DataBucket.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${DataBucket.Arn}/evaluation/*" # the scores of a run
               - Effect: Allow
                 Action: s3:PutObject
                 Resource: !Sub "${DataBucket.Arn}/e2e-mlops/*" # the step scripts
@@ -305,6 +311,161 @@ Resources:
                 Condition:
                   StringEquals:
                     iam:PassedToService: sagemaker.amazonaws.com
+
+  # Monitoring: the endpoint logs every purchase it is told about, with "hit": 1 if the
+  # book was one of the 10 it recommended (pipeline/inference.py). When too few are,
+  # the model is trained again on the old data and those purchases.
+  EndpointLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/sagemaker/Endpoints/e2e-mlops # where SageMaker writes
+      RetentionInDays: 30
+
+  # One value per purchase, 1 or 0: the average is the hit rate.
+  HitMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref EndpointLogGroup
+      FilterPattern: "{ $.purchase = 1 }"
+      MetricTransformations:
+        - MetricNamespace: e2e-mlops
+          MetricName: TopTenHit
+          MetricValue: $.hit
+
+  HitRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: e2e-mlops-hit-rate
+      AlarmDescription: Fewer than 15% of the purchases of 5 minutes were among the 10 recommended books
+      Namespace: e2e-mlops
+      MetricName: TopTenHit
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      ComparisonOperator: LessThanThreshold
+      Threshold: 0.15 # the minimum HR@10 of the pipeline, see pipeline/pipeline.py
+      TreatMissingData: notBreaching # no purchases, no alarm
+
+  RetrainRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: e2e-mlops-retrain
+      Description: The hit rate alarm went off
+      EventPattern:
+        source: [aws.cloudwatch]
+        detail-type: [CloudWatch Alarm State Change]
+        resources: [!GetAtt HitRateAlarm.Arn]
+        detail:
+          state:
+            value: [ALARM]
+      Targets:
+        - Id: retrain
+          Arn: !GetAtt RetrainFunction.Arn
+
+  RetrainPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RetrainFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt RetrainRule.Arn
+
+  RetrainFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: e2e-mlops-retrain
+      Description: Add the logged purchases to the raw data and start the pipeline
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 120
+      MemorySize: 512
+      Layers: # pandas and pyarrow, published by AWS
+        - !Sub "arn:aws:lambda:${AWS::Region}:336392948345:layer:AWSSDKPandas-Python313:17"
+      Role: !GetAtt RetrainRole.Arn
+      Environment:
+        Variables:
+          BUCKET: !Ref DataBucket
+          LOG_GROUP: !Ref EndpointLogGroup
+      Code:
+        ZipFile: |
+          import io
+          import json
+          import os
+
+          import boto3
+          import pandas as pd
+
+          NAME = "e2e-mlops"  # the pipeline
+          BUCKET = os.environ["BUCKET"]
+          KEY = "raw/interactions.parquet"
+          logs, s3, sagemaker = (boto3.client(name) for name in ["logs", "s3", "sagemaker"])
+
+
+          def handler(event, context):
+              """Add every purchase in the endpoint's log to the interactions and start a run."""
+              runs = sagemaker.list_pipeline_executions(
+                  PipelineName=NAME, SortOrder="Descending", MaxResults=1
+              )["PipelineExecutionSummaries"]
+              if runs and runs[0]["PipelineExecutionStatus"] == "Executing":
+                  return "A run is in progress"
+
+              pages = logs.get_paginator("filter_log_events").paginate(
+                  logGroupName=os.environ["LOG_GROUP"], filterPattern="{ $.purchase = 1 }"
+              )
+              lines = [json.loads(line["message"]) for page in pages for line in page["events"]]
+              interactions = pd.read_parquet(io.BytesIO(s3.get_object(Bucket=BUCKET, Key=KEY)["Body"].read()))
+              purchases = pd.DataFrame(lines)[interactions.columns]
+              # A purchase stays in the log for 30 days: add it once.
+              interactions = pd.concat([interactions, purchases]).drop_duplicates(["user_id", "parent_asin"])
+              table = io.BytesIO()
+              interactions.to_parquet(table, index=False)
+              s3.put_object(Bucket=BUCKET, Key=KEY, Body=table.getvalue())
+
+              # The same value as in pipeline/pipeline.py: a run on the same data is skipped.
+              raw = s3.list_objects_v2(Bucket=BUCKET, Prefix="raw/")
+              etags = "-".join(sorted(file["ETag"].strip('"') for file in raw["Contents"]))
+              run = sagemaker.start_pipeline_execution(
+                  PipelineName=NAME, PipelineParameters=[{"Name": "Data", "Value": etags}]
+              )
+              return run["PipelineExecutionArn"]
+
+  # The role of the retrain function: read the endpoint's log, rewrite one file, start the pipeline.
+  RetrainRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: e2e-mlops-retrain
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole # write its logs
+      Policies:
+        - PolicyName: retrain
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: logs:FilterLogEvents
+                Resource: !GetAtt EndpointLogGroup.Arn
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "${DataBucket.Arn}/raw/interactions.parquet"
+              - Effect: Allow
+                Action:
+                  - sagemaker:ListPipelineExecutions
+                  - sagemaker:StartPipelineExecution
+                Resource:
+                  - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/e2e-mlops"
+                  - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/e2e-mlops/*"
 
 Outputs:
   GitHubActionsRoleArn:

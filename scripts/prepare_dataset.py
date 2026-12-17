@@ -136,7 +136,7 @@ def save(name: str, build) -> Path:
     path = PROCESSED / f"{name}.parquet"
     if not path.exists():
         PROCESSED.mkdir(parents=True, exist_ok=True)
-        build().to_parquet(path, compression="zstd", index=False)
+        build().to_parquet(path, index=False)
     print(f"{path}  {path.stat().st_size / 1e6:.1f} MB")
     return path
 
