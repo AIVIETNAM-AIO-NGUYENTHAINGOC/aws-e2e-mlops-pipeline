@@ -88,9 +88,9 @@ def test_recordio_holds_the_same_vectors(out):
 def test_evaluation_report(out):
     report = json.loads((out / "evaluation/evaluation.json").read_text())
     assert report["users"] == 30
-    for scores in [report["model"], report["popularity"]]:
-        assert 0 < scores["ndcg"] <= scores["hr"] <= 1
-        assert scores["hr"] > 0.2  # the made-up data is easy
+    scores = report["model"]
+    assert 0 < scores["ndcg"] <= scores["hr"] <= 1
+    assert scores["hr"] > 0.2  # the made-up data is easy
 
 
 def test_endpoint_recommends_new_books(out, tmp_path):

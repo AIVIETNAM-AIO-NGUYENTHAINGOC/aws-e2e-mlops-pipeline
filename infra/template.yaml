@@ -19,6 +19,9 @@ Parameters:
   SubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
     Description: Subnets of that VPC.
+  AdminEmail:
+    Type: String
+    Description: Address that gets an email when a run of the pipeline ends. AWS asks it to confirm first.
 
 Conditions:
   ShouldCreateProvider: !Equals [!Ref CreateOIDCProvider, "true"]
@@ -220,6 +223,7 @@ Resources:
       Environment:
         Variables:
           EXECUTION_ROLE: !GetAtt SageMakerExecutionRole.Arn
+          ALARM: !Ref HitRateAlarm
       Code:
         ZipFile: |
           import os
@@ -239,7 +243,9 @@ Resources:
 
           def handler(event, context):
               """Put the approved model version on the endpoint: one ml.t2.medium, real time.
-              Approving an earlier version again goes back to it."""
+              Approving an earlier version again goes back to it. The instance of the version
+              before stays for 15 minutes: if the hit rate alarm goes off in that time,
+              SageMaker moves the traffic back to it."""
               package = event["detail"]
               version = f"{NAME}-v{package['ModelPackageVersion']}"  # names model and config
 
@@ -268,7 +274,17 @@ Resources:
                   )
               # An existing endpoint moves to the new model without downtime.
               deploy = sagemaker.update_endpoint if endpoint else sagemaker.create_endpoint
-              deploy(EndpointName=NAME, EndpointConfigName=version)
+              deploy(
+                  EndpointName=NAME,
+                  EndpointConfigName=version,
+                  DeploymentConfig={
+                      "BlueGreenUpdatePolicy": {
+                          "TrafficRoutingConfiguration": {"Type": "ALL_AT_ONCE", "WaitIntervalInSeconds": 0},
+                          "TerminationWaitInSeconds": 900,
+                      },
+                      "AutoRollbackConfiguration": {"Alarms": [{"AlarmName": os.environ["ALARM"]}]},
+                  },
+              )
               return f"Deploying {version}"
 
   # The role of the deploy function: only the endpoint e2e-mlops and its models.
@@ -305,6 +321,9 @@ Resources:
                   - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:model/e2e-mlops-*"
                   - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint-config/e2e-mlops-*"
                   - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/e2e-mlops"
+              - Effect: Allow
+                Action: cloudwatch:DescribeAlarms # the rollback alarm of a deployment
+                Resource: !GetAtt HitRateAlarm.Arn
               - Effect: Allow
                 Action: iam:PassRole
                 Resource: !GetAtt SageMakerExecutionRole.Arn
@@ -409,7 +428,7 @@ Resources:
           import boto3
           import pandas as pd
 
-          NAME = "e2e-mlops"  # the pipeline
+          NAME = "e2e-mlops"  # the pipeline and the endpoint
           BUCKET = os.environ["BUCKET"]
           KEY = "raw/interactions.parquet"
           logs, s3, sagemaker = (boto3.client(name) for name in ["logs", "s3", "sagemaker"])
@@ -417,6 +436,10 @@ Resources:
 
           def handler(event, context):
               """Add every purchase in the endpoint's log to the interactions and start a run."""
+              # A new model version is on trial: the alarm makes SageMaker go back to the
+              # version before it (see the deploy function). There is nothing to train.
+              if sagemaker.describe_endpoint(EndpointName=NAME)["EndpointStatus"] == "Updating":
+                  return "A deployment is in progress"
               runs = sagemaker.list_pipeline_executions(
                   PipelineName=NAME, SortOrder="Descending", MaxResults=1
               )["PipelineExecutionSummaries"]
@@ -476,6 +499,9 @@ Resources:
                   - s3:PutObject
                 Resource: !Sub "${DataBucket.Arn}/raw/interactions.parquet"
               - Effect: Allow
+                Action: sagemaker:DescribeEndpoint
+                Resource: !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/e2e-mlops"
+              - Effect: Allow
                 Action:
                   - sagemaker:ListPipelineExecutions
                   - sagemaker:StartPipelineExecution
@@ -483,6 +509,146 @@ Resources:
                   - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/e2e-mlops"
                   - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/e2e-mlops/*"
 
+  # Notification: an email to the administrator when a run of the pipeline ends.
+  AdminTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: e2e-mlops
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AdminEmail
+
+  NotifyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: e2e-mlops-notify
+      Description: A run of the pipeline e2e-mlops succeeded or failed
+      EventPattern:
+        source: [aws.sagemaker]
+        detail-type: [SageMaker Model Building Pipeline Execution Status Change]
+        detail:
+          pipelineArn: [!Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/e2e-mlops"]
+          currentPipelineExecutionStatus: [Succeeded, Failed]
+      Targets:
+        - Id: notify
+          Arn: !GetAtt NotifyFunction.Arn
+
+  NotifyPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotifyFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt NotifyRule.Arn
+
+  NotifyFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: e2e-mlops-notify
+      Description: Email the administrator how a run of the pipeline ended
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt NotifyRole.Arn
+      Environment:
+        Variables:
+          BUCKET: !Ref DataBucket
+          TOPIC: !Ref AdminTopic
+          STUDIO: !Sub "https://${AWS::Region}.console.aws.amazon.com/sagemaker/home?region=${AWS::Region}#/studio/${StudioDomain.DomainId}"
+      Code:
+        ZipFile: |
+          import json
+          import os
+
+          import boto3
+
+          NAME = "e2e-mlops"  # the pipeline and the model group
+          s3, sagemaker, sns = (boto3.client(name) for name in ["s3", "sagemaker", "sns"])
+
+          WAITING = """The pipeline {name} trained a new model: version {version}.
+
+          HR@10    {hr:.1%}  (minimum 15%)
+          NDCG@10  {ndcg:.1%}  (minimum 8%)
+
+          It waits for your approval. The approved version goes to the endpoint {name}.
+
+          To approve it in SageMaker Studio:
+          1. Open {studio}
+             and choose Open Studio.
+          2. Choose Models, Registered models, {name}, version {version}.
+          3. Choose Update status, Approved.
+
+          Or from the command line:
+          aws sagemaker update-model-package --model-approval-status Approved --model-package-arn {arn}
+
+          Run: {run}"""
+
+          FAILED = """A run of the pipeline {name} failed. No model version was registered.
+
+          {reasons}
+
+          To see the run: open {studio}
+          and choose Open Studio, then Pipelines, {name}, Executions.
+
+          Run: {run}"""
+
+
+          def handler(event, context):
+              """Email the administrator: a model version waits for approval, or why the run failed."""
+              arn = event["detail"]["pipelineExecutionArn"]
+              run = arn.split("/")[-1]
+              if event["detail"]["currentPipelineExecutionStatus"] == "Succeeded":
+                  newest = sagemaker.list_model_packages(
+                      ModelPackageGroupName=NAME, SortBy="CreationTime", SortOrder="Descending", MaxResults=1
+                  )["ModelPackageSummaryList"][0]
+                  version = newest["ModelPackageVersion"]
+                  report = s3.get_object(Bucket=os.environ["BUCKET"], Key=f"evaluation/{run}/evaluation.json")
+                  subject = f"{NAME}: model version {version} waits for your approval"
+                  text = WAITING.format(
+                      name=NAME, version=version, arn=newest["ModelPackageArn"], run=run,
+                      studio=os.environ["STUDIO"], **json.load(report["Body"])["model"],
+                  )
+              else:
+                  steps = sagemaker.list_pipeline_execution_steps(PipelineExecutionArn=arn)["PipelineExecutionSteps"]
+                  reasons = [f"Step {step['StepName']}: {step['FailureReason']}" for step in steps if "FailureReason" in step]
+                  subject = f"{NAME}: a run of the pipeline failed"
+                  text = FAILED.format(name=NAME, reasons="\n".join(reasons), run=run, studio=os.environ["STUDIO"])
+              sns.publish(TopicArn=os.environ["TOPIC"], Subject=subject, Message=text)
+
+  # The role of the notify function: read how the run ended, send to the topic.
+  NotifyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: e2e-mlops-notify
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole # write its logs
+      Policies:
+        - PolicyName: notify
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AdminTopic
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${DataBucket.Arn}/evaluation/*"
+              - Effect: Allow
+                Action: sagemaker:ListPipelineExecutionSteps
+                Resource: !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:pipeline/e2e-mlops/execution/*"
+              - Effect: Allow
+                Action: sagemaker:ListModelPackages
+                Resource: "*" # the action has no resource to limit it to
+
 Outputs:
+  AdminTopicArn:
+    Value: !Ref AdminTopic
   GitHubActionsRoleArn:
     Value: !GetAtt GitHubActionsRole.Arn

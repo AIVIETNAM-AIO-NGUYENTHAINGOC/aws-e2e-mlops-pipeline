@@ -1,5 +1,7 @@
-"""Simulate purchases that the model does not expect (drift) and report them to the
-endpoint, which logs them for the hit rate alarm (see pipeline/inference.py).
+"""Play the users: ask the endpoint what it recommends and report purchases that the
+model does not expect. The endpoint logs them for the hit rate alarm (see
+pipeline/inference.py). While a new model version is on trial the alarm makes the
+endpoint go back to the version before it, else it starts the retraining.
 
 Every user takes exactly two more books in the 60 days after the data. The endpoint gives the
 10 books it recommends to the user, and each new book is
@@ -13,7 +15,7 @@ hit rate alarm.
 Only users and books of the data are used.
 
 export AWS_PROFILE=aws-e2e-mlops
-python scripts/simulate_purchases.py
+python scripts/simulate_traffic.py
 """
 
 import json

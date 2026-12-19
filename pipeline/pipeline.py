@@ -26,6 +26,7 @@ from sagemaker.core.workflow.parameters import ParameterString
 from sagemaker.core.workflow.pipeline_context import PipelineSession
 from sagemaker.core.workflow.properties import PropertyFile
 from sagemaker.mlops.workflow.condition_step import ConditionStep
+from sagemaker.mlops.workflow.fail_step import FailStep
 from sagemaker.mlops.workflow.model_step import ModelStep
 from sagemaker.mlops.workflow.pipeline import Pipeline
 from sagemaker.mlops.workflow.steps import (
@@ -251,10 +252,15 @@ register = ModelStep(
 
 
 # Quality gate: a model is registered only if it reaches both minimums on the test set.
-# The popularity baseline reaches HR@10 0.016 and NDCG@10 0.009.
+# Else the run fails, so a run that succeeded always has a model version waiting for
+# approval.
 minimums = {"hr": 0.15, "ndcg": 0.08}
+below = FailStep(
+    name="BelowMinimums",
+    error_message=f"The model is below the minimums {minimums}: not registered",
+)
 check = ConditionStep(
-    name="Evaluation",
+    name="QualityGate",
     conditions=[
         ConditionGreaterThanOrEqualTo(
             left=JsonGet(
@@ -267,6 +273,7 @@ check = ConditionStep(
         for name, minimum in minimums.items()
     ],
     if_steps=[register],
+    else_steps=[below],
 )
 
 pipeline = Pipeline(
@@ -278,8 +285,8 @@ pipeline = Pipeline(
 
 
 def follow(run):
-    """Wait for the run to end and print its steps and scores. Exit 1 unless it succeeded
-    and the model reached the minimums."""
+    """Wait for the run to end and print its steps and scores. Exit 1 unless it
+    succeeded: a run whose model is below the minimums fails."""
     sagemaker = boto_session.client("sagemaker")
     while True:
         status = sagemaker.describe_pipeline_execution(PipelineExecutionArn=run)
@@ -297,8 +304,6 @@ def follow(run):
     scores = boto_session.client("s3").get_object(Bucket=bucket, Key=key)["Body"]
     scores = json.load(scores)["model"]
     print(f"HR@10 {scores['hr']:.4f}, NDCG@10 {scores['ndcg']:.4f}")
-    if any(scores[name] < minimum for name, minimum in minimums.items()):
-        sys.exit(f"The model is below the minimums {minimums}: not registered")
     print("A new model version is registered: approve it in the Model Registry")
 
 

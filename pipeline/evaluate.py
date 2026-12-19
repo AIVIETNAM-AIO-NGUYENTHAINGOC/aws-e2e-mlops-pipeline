@@ -1,4 +1,4 @@
-"""Evaluation step: HR@10 and NDCG@10 on the test set, against a popularity baseline.
+"""Evaluation step: HR@10 and NDCG@10 on the test set.
 
 For every test user, all books are scored, the books the user already has are removed
 and the 10 best are kept. The held-out last book of the user is the only correct answer.
@@ -88,7 +88,6 @@ known = known[known["label"] == 1]
 users = np.concatenate([known["user"], known["user"]])
 bought = np.concatenate([known["item"], known["prev"]])  # prev: the user's first book
 seen = csr_matrix((np.ones(len(users)), (users, bought)), shape=(n_users, n_items))
-popularity = np.bincount(known["item"], minlength=n_items).astype(float)
 
 test = pd.read_parquet(f"{FEATURES}/test.parquet")
 
@@ -108,12 +107,11 @@ def evaluate(scores):
 
 
 # The pipeline registers the model only if its two numbers reach the minimums set in
-# pipeline.py; the baseline is there for the reviewer.
+# pipeline.py.
 report = {
     "users": len(test),
     "k": K,
     "model": evaluate(context @ book_vectors.T + book_scores),
-    "popularity": evaluate(np.tile(popularity, (len(test), 1))),
 }
 print(json.dumps(report, indent=2))
 with open(f"{OUT}/evaluation.json", "w") as f:
@@ -134,7 +132,8 @@ np.savez(
     owned_books=owned.indices,
     user_ids=pd.read_parquet(f"{FEATURES}/users.parquet")["user_id"].to_numpy(str),
     item_ids=pd.read_parquet(f"{FEATURES}/items.parquet")["parent_asin"].to_numpy(str),
-    popular=np.argsort(-popularity)[:K],  # for users the model does not know
+    # For users the model does not know: the books bought most.
+    popular=np.argsort(-np.bincount(known["item"], minlength=n_items))[:K],
 )
 with tarfile.open(f"{OUT}/model.tar.gz", "w:gz") as tar:
     tar.add(f"{OUT}/model.npz", "model.npz")

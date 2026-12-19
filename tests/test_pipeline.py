@@ -34,7 +34,7 @@ def steps(definition):
 
 def test_steps_in_order(steps):
     names = [step["Name"] for step in steps]
-    assert names == ["Validate", "Features", "Tune", "Train", "Evaluate", "Evaluation"]
+    assert names == ["Validate", "Features", "Tune", "Train", "Evaluate", "QualityGate"]
 
 
 FEATURES = {
@@ -108,6 +108,8 @@ def test_model_is_registered_only_above_the_minimums(steps):
         assert condition["Type"] == "GreaterThanOrEqualTo"
         assert condition["LeftValue"]["Std:JsonGet"]["Path"] == path
         assert condition["RightValue"] == minimum
+    (below,) = gate["ElseSteps"]  # the run fails, so a run that succeeded has a model
+    assert below["Type"] == "Fail"
     (register,) = gate["IfSteps"]
     assert register["Arguments"]["ModelPackageGroupName"] == "e2e-mlops"
     assert register["Arguments"]["ModelApprovalStatus"] == "PendingManualApproval"

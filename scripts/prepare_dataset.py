@@ -2,7 +2,8 @@
 
 Downloads the official 5-core ratings and the item metadata, keeps 2022 and 2023,
 applies 10-core, and writes two Parquet files to data/processed/. A file that already
-exists is not rebuilt. --upload pushes the files to S3.
+exists is not rebuilt. --upload pushes the files to S3; --upload 2022 pushes only the
+interactions up to the end of 2022, with 10-core applied again.
 """
 
 import gzip
@@ -141,21 +142,34 @@ def save(name: str, build) -> Path:
     return path
 
 
-def upload(files: list[Path]) -> None:
+def until(year: int) -> Path:
+    """The interactions up to the end of that year, in a file of their own."""
+    df = pd.read_parquet(PROCESSED / "interactions.parquet")
+    df = k_core(df[pd.to_datetime(df["timestamp"], unit="ms").dt.year <= year], K)
+    print(f"up to {year}: {len(df):,} interactions")
+    path = PROCESSED / f"interactions-{year}.parquet"
+    df.to_parquet(path, index=False)
+    return path
+
+
+def upload(files: dict[str, Path]) -> None:
     session = boto3.Session()  # profile and region come from the environment
     account = session.client("sts").get_caller_identity()["Account"]
     bucket = f"e2e-mlops-{account}-{session.region_name}"
     s3 = session.client("s3")
-    for path in files:
-        print(f"uploading {path.name} -> s3://{bucket}/raw/{path.name}")
-        s3.upload_file(str(path), bucket, f"raw/{path.name}")
+    for name, path in files.items():
+        print(f"uploading {path.name} -> s3://{bucket}/raw/{name}.parquet")
+        s3.upload_file(str(path), bucket, f"raw/{name}.parquet")
 
 
 def main() -> None:
-    files = [save("interactions", build_interactions)]
-    interactions = pd.read_parquet(files[0])
-    files.append(save("items", lambda: build_items(interactions)))
+    files = {"interactions": save("interactions", build_interactions)}
+    interactions = pd.read_parquet(files["interactions"])
+    files["items"] = save("items", lambda: build_items(interactions))
     if "--upload" in sys.argv:
+        year = sys.argv[sys.argv.index("--upload") + 1 :]
+        if year:
+            files["interactions"] = until(int(year[0]))
         upload(files)
 
 
