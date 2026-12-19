@@ -435,16 +435,17 @@ Resources:
 
 
           def handler(event, context):
-              """Add every purchase in the endpoint's log to the interactions and start a run."""
+              """Add every purchase in the endpoint's log to the interactions and start a run.
+              What it did goes to its log."""
               # A new model version is on trial: the alarm makes SageMaker go back to the
               # version before it (see the deploy function). There is nothing to train.
               if sagemaker.describe_endpoint(EndpointName=NAME)["EndpointStatus"] == "Updating":
-                  return "A deployment is in progress"
+                  return print("A deployment is in progress: the endpoint goes back, nothing to train")
               runs = sagemaker.list_pipeline_executions(
                   PipelineName=NAME, SortOrder="Descending", MaxResults=1
               )["PipelineExecutionSummaries"]
               if runs and runs[0]["PipelineExecutionStatus"] == "Executing":
-                  return "A run is in progress"
+                  return print("A run of the pipeline is in progress: nothing started")
 
               pages = logs.get_paginator("filter_log_events").paginate(
                   logGroupName=os.environ["LOG_GROUP"], filterPattern='"purchase"'
@@ -466,7 +467,7 @@ Resources:
               run = sagemaker.start_pipeline_execution(
                   PipelineName=NAME, PipelineParameters=[{"Name": "Data", "Value": etags}]
               )
-              return run["PipelineExecutionArn"]
+              print(f"Added the purchases: {len(interactions):,} interactions. Started {run['PipelineExecutionArn']}")
 
   # The role of the retrain function: read the endpoint's log, rewrite one file, start the pipeline.
   RetrainRole:

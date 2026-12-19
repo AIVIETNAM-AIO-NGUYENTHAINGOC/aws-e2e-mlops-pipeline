@@ -36,7 +36,7 @@ aws sagemaker describe-endpoint --endpoint-name e2e-mlops --output text --query 
   '[EndpointStatus, PendingDeploymentSummary.ProductionVariants[0].VariantStatus[0].Status]'
 ```
 
-Now the incident, at once: a script plays the users and reports two purchases per user, of which only 10% are among the recommended books. It takes about 2 minutes.
+Now the incident, at once: a script plays the users of 2022 and reports four purchases per user, books of 2022, of which only 10% are among the recommended books. It takes about a minute.
 
 ```bash
 python scripts/simulate_traffic.py
@@ -50,14 +50,6 @@ aws sagemaker describe-endpoint --endpoint-name e2e-mlops --output text \
   --query '[EndpointStatus, EndpointConfigName, FailureReason]'
 ```
 
-The Model Registry still shows the second version as approved. Reject it:
-
-```bash
-aws sagemaker update-model-package --model-approval-status Rejected --model-package-arn \
-  "$(aws sagemaker list-model-packages --model-package-group-name e2e-mlops \
-  --query 'ModelPackageSummaryList[0].ModelPackageArn' --output text)"
-```
-
 ## Screens to open
 
 | Screen | Where |
@@ -69,7 +61,7 @@ aws sagemaker update-model-package --model-approval-status Rejected --model-pack
 
 ## What remains
 
-- To go back by hand, approve an earlier version again. After the trial this takes as long as a deployment.
+- The Model Registry still shows the second version as `Approved`, though the endpoint serves the first. To put a version on the endpoint again, by hand, set it to `Rejected` and then to `Approved`.
 - Approve a version only when the endpoint is `InService` and the alarm is `OK`: else the approval is lost or rolled back at once.
 - A version that answers with errors needs a second rollback alarm, on `Invocation5XXErrors`.
 - After the trial nobody watches the model: [scenario 3](../3_data_drift/README.md).

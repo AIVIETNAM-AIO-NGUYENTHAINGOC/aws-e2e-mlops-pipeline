@@ -45,9 +45,8 @@ The endpoint starts, a few minutes. Then ask it for the 10 books of a user:
 
 ```bash
 sleep 60 && aws sagemaker wait endpoint-in-service --endpoint-name e2e-mlops
-USER_ID=$(python -c "import pandas as pd; print(pd.read_parquet('data/processed/interactions-2022.parquet')['user_id'][0])")
 aws sagemaker-runtime invoke-endpoint --endpoint-name e2e-mlops --content-type application/json \
-  --cli-binary-format raw-in-base64-out --body "{\"user_id\": \"$USER_ID\"}" /dev/stdout
+  --cli-binary-format raw-in-base64-out --body '{"user_id": "AE22EJZ4354VB7MN4IE2CDGHA2DQ"}' /dev/stdout
 ```
 
 ## Screens to open

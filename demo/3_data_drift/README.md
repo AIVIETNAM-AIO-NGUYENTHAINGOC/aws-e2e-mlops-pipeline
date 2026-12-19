@@ -1,6 +1,6 @@
 # Scenario 3: data drift
 
-Before: [scenario 2](../2_new_version_rollback/README.md) is done and the alarm `e2e-mlops-hit-rate` is `OK` again, about 5 minutes after the script.
+Before: [scenario 2](../2_new_version_rollback/README.md) is done. The endpoint is `InService` with the first version, and the alarm `e2e-mlops-hit-rate` is `OK` again, 5 to 15 minutes after the script.
 
 ## Problem
 
@@ -23,23 +23,15 @@ The application reports every purchase to the endpoint, in a request with three 
 
 ## Commands
 
-Put the second version on the endpoint again and wait until its trial is over, about 20 minutes:
+Check that the alarm is `OK`. Then the users change: the same script as in scenario 2, this time with no deployment in progress.
 
 ```bash
 export AWS_PROFILE=aws-e2e-mlops
-aws sagemaker update-model-package --model-approval-status Approved --model-package-arn \
-  "$(aws sagemaker list-model-packages --model-package-group-name e2e-mlops \
-  --query 'ModelPackageSummaryList[0].ModelPackageArn' --output text)"
-sleep 60 && aws sagemaker wait endpoint-in-service --endpoint-name e2e-mlops
-```
-
-The users change: the same script as in scenario 2.
-
-```bash
+aws cloudwatch describe-alarms --alarm-names e2e-mlops-hit-rate --query 'MetricAlarms[0].StateValue'
 python scripts/simulate_traffic.py
 ```
 
-A few minutes later the alarm is `ALARM`. The endpoint is `InService`, so this time a run starts:
+About a minute later the alarm is `ALARM`. The endpoint is `InService`, so this time a run starts:
 
 ```bash
 aws cloudwatch describe-alarms --alarm-names e2e-mlops-hit-rate --query 'MetricAlarms[0].StateValue'
@@ -61,6 +53,6 @@ About 30 minutes later an email arrives: a third version waits for approval.
 
 ## What remains
 
-- A purchase stays in the log for 30 days and is added to the data once. The purchases of scenario 2 were the same ones, so they are not added twice.
+- The log also holds the purchases of scenario 2. The retraining adds every purchase of the log, each one once.
 - The alarm starts the function only when it goes off. The next retraining needs it to be `OK` first.
 - A change of the code still needs a person to start the run: [scenario 4](../4_cicd/README.md).
